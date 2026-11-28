@@ -30,6 +30,19 @@ named where it is enforced:
 - PRIORITY, THEN FIFO; RESERVATIONS ARE KEPT. Critical-path work goes
   first; within a class, the earliest request. A slot promised to a named
   owner is not taken by anyone else's heavy job.
+- A JOB THAT CANNOT FIT IS SAID SO AT ONCE. When even an idle box (every
+  scheduled job ended) could not hold its best-case need as the box's other
+  load stands, its wait reason says IT CANNOT FIT and what to resubmit with (edge's 45.3.1 clippy,
+  --peak 10, sat 21 min at [critical] against 15.2 GB, 2026-11-28).
+- AN IDLE HOLD GIVES BACK ITS RESERVATION. A job whose use has stayed at or
+  under `idle_fraction` of its estimate for `idle_secs` (a hung test, a waiter)
+  reserves only what it uses plus a margin. A kernel `cargo test` stuck on one
+  idle thread held 3 GB at 0.01 GB used for over an hour and kept the
+  critical path out (2026-11-28).
+- A RESERVATION YIELDS TO ANOTHER OWNER'S CRITICAL WORK in time: a critical
+  heavy job of another owner that has waited `reserve_yield_secs` is not held
+  by the promise (a server reservation held edge's 45.3.1, the 2.24 critical
+  path, 2026-11-28).
 - LIGHT WORK BACKFILLS, BUT NEVER STARVES THE HEAD. A light job may start
   beside others when it fits. Once the first heavy waiter has waited
   ``starve_secs``, nothing behind it starts until it does.
@@ -84,6 +97,14 @@ class Policy:
     #: with nothing scheduled running, a critical job, a small job, or one that
     #: has waited `starve_secs`. A box at load 34/32 read 10-12%.
     cpu_psi_max: float = 25.0
+    #: IDLE HOLD: a running job at least this old whose largest use so far is at
+    #: or under `idle_fraction` of its estimated peak keeps only
+    #: max(used x1.3, used + 1.5 GB) reserved (its cap does not change).
+    idle_secs: float = 600.0
+    idle_fraction: float = 0.1
+    #: A reservation stops holding another owner's CRITICAL heavy job once that
+    #: job has waited this long.
+    reserve_yield_secs: float = 900.0
 
 
 @dataclass(frozen=True)
@@ -136,10 +157,20 @@ class Running:
 
 
 def reclaim(peak_gb: float, used_gb: float, max_used_gb: float, settled_since: Optional[float],
-            now: float, policy: "Policy") -> Optional[float]:
+            now: float, policy: "Policy", low_since: Optional[float] = None) -> Optional[float]:
     """The reservation a running job settles to after its peak, or None while
-    it has not (see Policy.reach_fraction). Never above its estimated peak."""
-    if settled_since is None or peak_gb <= 0:
+    it has not (see Policy.reach_fraction). Never above its estimated peak.
+
+    IDLE HOLD (see Policy.idle_secs): a job whose use has stayed at or under
+    `idle_fraction` of its estimate since `low_since`, for that long, settles
+    too, without ever reaching its peak (what it used before does not
+    matter: the kernel job had used 1.2 GB in its check stage)."""
+    if peak_gb <= 0:
+        return None
+    if (low_since is not None and now - low_since >= policy.idle_secs
+            and used_gb <= policy.idle_fraction * peak_gb):
+        return round(min(peak_gb, max(used_gb * 1.3, used_gb + 1.5)), 2)
+    if settled_since is None:
         return None
     if max_used_gb < policy.reach_fraction * peak_gb:
         return None
@@ -188,6 +219,9 @@ def decide(
 ) -> Decision:
     d = Decision()
     room = projected(machine, running)
+    # What this box could ever give a job: what is available now plus what the
+    # scheduled jobs use (all of it comes back when they end).
+    capacity = machine.available_gb + sum(j.used_gb for j in running if not j.uncapped)
     d.projected_gb = round(room, 1)
     heavy_holders: List[str] = [f"{r.owner}:{r.kind}" for r in running if r.heavy(policy)]
     count = len(running)
@@ -261,8 +295,12 @@ def decide(
                 "heavy job starts until it does"
             )
             continue
-        if heavy and reserved_for and r.owner != reserved_for:
-            d.waits[r.id] = f"the heavy slot is promised to {reserved_for}"
+        yields = (r.priority == "critical" and now - r.created >= policy.reserve_yield_secs)
+        if heavy and reserved_for and r.owner != reserved_for and not yields:
+            d.waits[r.id] = (
+                f"the heavy slot is promised to {reserved_for} (until it unreserves; a critical job "
+                f"passes after {policy.reserve_yield_secs / 60:.0f} min)"
+            )
             continue
         if heavy and len(heavy_holders) >= policy.max_heavy:
             if policy.max_heavy == 1:
@@ -306,12 +344,23 @@ def decide(
             # the two agree within a couple of GB; cap + floor/2 alone held a
             # measured 10 GB build off a 15.5 GB idle box (2026-11-21).
             need = min(need, max(r.budget() + policy.floor_gb / 4, r.peak_gb + policy.floor_gb / 2))
+        # The best this job could ever be asked for: the idle-box rule.
+        best = min(max(r.budget(), r.peak_gb + policy.floor_gb),
+                   max(r.budget() + policy.floor_gb / 4, r.peak_gb + policy.floor_gb / 2))
+        if r.small:
+            best = min(best, max(r.budget(), r.peak_gb + policy.floor_gb / 2))
         if room < need:
             d.waits[r.id] = (
                 f"memory: needs {r.budget():.1f} GB for its cap and {r.peak_gb:.1f} GB plus the "
                 f"{policy.floor_gb:.0f} GB floor for its expected peak, "
                 f"{room:.1f} GB projected free once running jobs reach their peaks"
             )
+            if best > capacity:
+                d.waits[r.id] += (
+                    f". IT CANNOT FIT as the box stands: it needs {best:.1f} GB even on an idle box, "
+                    f"and with every scheduled job ended this box frees {capacity:.1f} GB; unless "
+                    "other load leaves, it waits forever. Resubmit with --peak near its measured need"
+                )
             if heavy and now - r.created >= policy.starve_secs:
                 head_starving = r
             if heavy and r.priority == "critical":

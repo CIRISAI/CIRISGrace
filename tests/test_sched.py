@@ -231,6 +231,47 @@ class Policy(unittest.TestCase):
         self.assertIn("s", d.start, d.waits)
         self.assertIn("nothing passes it now", d.waits["b"])
 
+    def test_a_job_that_cannot_fit_says_so(self):
+        # 2026-11-28: edge's 45.3.1 clippy at --peak 10 (cap 11.5) sat 21 min at
+        # [critical] on a box that frees 15.2 GB: 10 + 6 floor = 16 never fits.
+        p = pol.Policy(floor_gb=6, max_heavy=2)
+        edge = pol.Request("e", "edge", "clippy", 10.0, "critical", budget_gb=11.5)
+        hung = pol.Running("k", "kernel", "test", 3.0, 0.01, budget_gb=3.0)
+        d = pol.decide([edge], [hung], pol.Machine(12.2, BIG_DISK), p)
+        self.assertEqual(d.start, [])
+        self.assertIn("IT CANNOT FIT", d.waits["e"])
+        self.assertIn("--peak", d.waits["e"])
+        # A job that would fit once the running job ends is not told it never will.
+        d2 = pol.decide([edge], [pol.Running("k", "kernel", "test", 3.0, 3.0, budget_gb=3.0)],
+                        pol.Machine(12.2, BIG_DISK), p)
+        self.assertNotIn("CANNOT FIT", d2.waits["e"])
+
+    def test_an_idle_hold_gives_back_its_reservation(self):
+        # 2026-11-28: a kernel cargo test stuck on one idle thread held 3 GB at
+        # 0.01 GB used for over an hour, keeping the critical path out.
+        p = pol.Policy(idle_secs=600, idle_fraction=0.1)
+        self.assertIsNone(pol.reclaim(3.0, 0.01, 1.19, None, 300.0, p, low_since=0.0), "too soon")
+        self.assertEqual(pol.reclaim(3.0, 0.01, 1.19, None, 700.0, p, low_since=0.0), 1.51,
+                         "what it used before (1.19 GB, its check stage) does not matter")
+        self.assertIsNone(pol.reclaim(3.0, 0.5, 1.19, None, 700.0, p, low_since=0.0),
+                          "a job using over a tenth of its estimate is working")
+        self.assertIsNone(pol.reclaim(3.0, 0.01, 0.01, None, 700.0, p), "never low, no idle reclaim")
+
+    def test_a_reservation_yields_to_another_owners_critical_job_in_time(self):
+        # 2026-11-28: a server reservation held edge's 45.3.1, the critical path.
+        p = pol.Policy(floor_gb=6, max_heavy=2, reserve_yield_secs=900)
+        crit = pol.Request("e", "edge", "clippy", 6.0, "critical", created=0, budget_gb=7.5)
+        box = pol.Machine(28, BIG_DISK)
+        held = pol.decide([crit], [], box, p, reserved_for="cirisserver", now=600)
+        self.assertEqual(held.start, [])
+        self.assertIn("promised to cirisserver", held.waits["e"])
+        self.assertIn("unreserves", held.waits["e"])
+        passed = pol.decide([crit], [], box, p, reserved_for="cirisserver", now=1000)
+        self.assertEqual(passed.start, ["e"])
+        normal = pol.Request("n", "edge", "clippy", 6.0, "normal", created=0, budget_gb=7.5)
+        self.assertEqual(pol.decide([normal], [], box, p, reserved_for="cirisserver", now=5000).start, [],
+                         "a normal job still keeps the promise")
+
     def test_memory_pressure_holds_every_start(self):
         light = pol.Request("l", "CIRISClient", "gates", 1.0, budget_gb=2.0)
         calm = pol.Machine(28, BIG_DISK, psi_some_avg10=2.0)
