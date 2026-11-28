@@ -94,7 +94,8 @@ def running_view(d, track: bool = False, now: Optional[float] = None) -> List[po
             state.put(d, "leases", v)
         out.append(pol.Running(v["id"], v["owner"], v["kind"], peak, used_f,
                                budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
-                               reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now)))
+                               reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now,
+                                                        started=v.get("started"))))
     # Builds under the legacy cargo_guard.sh never asked this scheduler, but
     # they use the same memory. Each counts as a running job whose peak is
     # its own cap, until every session has moved over.
@@ -134,6 +135,8 @@ def policy_from_env() -> pol.Policy:
         max_heavy=int(e("GRACE_SCHED_MAX_HEAVY", 2)),
         starve_secs=float(e("GRACE_SCHED_STARVE_SECS", 1800)),
         settle_secs=float(e("GRACE_SCHED_SETTLE_SECS", 120)),
+        idle_secs=float(e("GRACE_SCHED_IDLE_SECS", 600)),
+        reserve_yield_secs=float(e("GRACE_SCHED_RESERVE_YIELD_SECS", 900)),
         psi_max=float(e("GRACE_SCHED_PSI_MAX", 10)),
         cpu_psi_max=float(e("GRACE_SCHED_CPU_PSI_MAX", 25)),
     )
@@ -489,4 +492,9 @@ def _execute(job_id: str, req: Dict, argv: List[str], cap: float, timeout_secs: 
                                                      if killed else "")
     _say(f"{job_id} done: rc {rc}{note}, {secs} s, need {need_gb:g} GB (memory.peak {peak_gb:g}, "
          f"estimate {req['peak_gb']:g})")
+    if oom:
+        # Say what to do, not only what happened: a release wheel declared 7 GB
+        # was killed at its 8.5 GB cap after 29 min (2026-11-28).
+        _say(f"{job_id}: it needed more than its {cap:g} GB cap; resubmit with --peak "
+             f"{max(round(peak_gb * 1.2, 1), req['peak_gb'] + 2):g} or more (or --cap to set the cap)")
     return 124 if timed_out else (rc if rc >= 0 else 128 - rc)
