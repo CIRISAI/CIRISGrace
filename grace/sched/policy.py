@@ -34,8 +34,8 @@ named where it is enforced:
   scheduled job ended) could not hold its best-case need as the box's other
   load stands, its wait reason says IT CANNOT FIT and what to resubmit with (edge's 45.3.1 clippy,
   --peak 10, sat 21 min at [critical] against 15.2 GB, 2026-11-28).
-- AN IDLE HOLD GIVES BACK ITS RESERVATION. A job that has run `idle_secs` and
-  never used more than `idle_fraction` of its estimate (a hung test, a waiter)
+- AN IDLE HOLD GIVES BACK ITS RESERVATION. A job whose use has stayed at or
+  under `idle_fraction` of its estimate for `idle_secs` (a hung test, a waiter)
   reserves only what it uses plus a margin. A kernel `cargo test` stuck on one
   idle thread held 3 GB at 0.01 GB used for over an hour and kept the
   critical path out (2026-11-28).
@@ -157,17 +157,18 @@ class Running:
 
 
 def reclaim(peak_gb: float, used_gb: float, max_used_gb: float, settled_since: Optional[float],
-            now: float, policy: "Policy", started: Optional[float] = None) -> Optional[float]:
+            now: float, policy: "Policy", low_since: Optional[float] = None) -> Optional[float]:
     """The reservation a running job settles to after its peak, or None while
     it has not (see Policy.reach_fraction). Never above its estimated peak.
 
-    IDLE HOLD (see Policy.idle_secs): a job that has run that long and never
-    used more than `idle_fraction` of its estimate settles too, without ever
-    reaching its peak."""
+    IDLE HOLD (see Policy.idle_secs): a job whose use has stayed at or under
+    `idle_fraction` of its estimate since `low_since`, for that long, settles
+    too, without ever reaching its peak (what it used before does not
+    matter: the kernel job had used 1.2 GB in its check stage)."""
     if peak_gb <= 0:
         return None
-    if (started is not None and now - started >= policy.idle_secs
-            and max_used_gb <= policy.idle_fraction * peak_gb):
+    if (low_since is not None and now - low_since >= policy.idle_secs
+            and used_gb <= policy.idle_fraction * peak_gb):
         return round(min(peak_gb, max(used_gb * 1.3, used_gb + 1.5)), 2)
     if settled_since is None:
         return None

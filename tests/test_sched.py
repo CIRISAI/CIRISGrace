@@ -250,11 +250,12 @@ class Policy(unittest.TestCase):
         # 2026-11-28: a kernel cargo test stuck on one idle thread held 3 GB at
         # 0.01 GB used for over an hour, keeping the critical path out.
         p = pol.Policy(idle_secs=600, idle_fraction=0.1)
-        self.assertIsNone(pol.reclaim(3.0, 0.01, 0.01, None, 300.0, p, started=0.0), "too young")
-        self.assertEqual(pol.reclaim(3.0, 0.01, 0.01, None, 700.0, p, started=0.0), 1.51)
-        self.assertIsNone(pol.reclaim(3.0, 0.5, 0.5, None, 700.0, p, started=0.0),
-                          "a job that used over a tenth of its estimate is working")
-        self.assertIsNone(pol.reclaim(3.0, 0.01, 0.01, None, 700.0, p), "no start time, no idle reclaim")
+        self.assertIsNone(pol.reclaim(3.0, 0.01, 1.19, None, 300.0, p, low_since=0.0), "too soon")
+        self.assertEqual(pol.reclaim(3.0, 0.01, 1.19, None, 700.0, p, low_since=0.0), 1.51,
+                         "what it used before (1.19 GB, its check stage) does not matter")
+        self.assertIsNone(pol.reclaim(3.0, 0.5, 1.19, None, 700.0, p, low_since=0.0),
+                          "a job using over a tenth of its estimate is working")
+        self.assertIsNone(pol.reclaim(3.0, 0.01, 0.01, None, 700.0, p), "never low, no idle reclaim")
 
     def test_a_reservation_yields_to_another_owners_critical_job_in_time(self):
         # 2026-11-28: a server reservation held edge's 45.3.1, the critical path.

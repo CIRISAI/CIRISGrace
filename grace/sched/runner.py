@@ -88,14 +88,23 @@ def running_view(d, track: bool = False, now: Optional[float] = None) -> List[po
             settled = None
         elif settled is None:
             settled = now
-        if track and (max_used != v.get("max_used_gb") or settled != v.get("settled_since")):
+        # IDLE HOLD: since when this job's use has stayed at or under
+        # idle_fraction of its estimate (a hung test, a waiter).
+        low = v.get("low_since")
+        if used_f > pol_now.idle_fraction * peak:
+            low = None
+        elif low is None:
+            low = now
+        if track and (max_used != v.get("max_used_gb") or settled != v.get("settled_since")
+                      or low != v.get("low_since")):
             v["max_used_gb"] = round(max_used, 3)
             v["settled_since"] = settled
+            v["low_since"] = low
             state.put(d, "leases", v)
         out.append(pol.Running(v["id"], v["owner"], v["kind"], peak, used_f,
                                budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
                                reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now,
-                                                        started=v.get("started"))))
+                                                        low_since=low)))
     # Builds under the legacy cargo_guard.sh never asked this scheduler, but
     # they use the same memory. Each counts as a running job whose peak is
     # its own cap, until every session has moved over.
