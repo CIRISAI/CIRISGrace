@@ -225,8 +225,11 @@ class Policy(unittest.TestCase):
         head = pol.Request("h", "persist", "seam-check", 8.0, budget_gb=9.5, created=0)
         small = pol.Request("s", "verify", "cargo test", 0.5, budget_gb=2.0, created=10, small=True)
         big = pol.Request("b", "edge", "clippy", 5.0, budget_gb=7.0, created=20)
+        # The head fits once the running 3 GB job ends (capacity 13 GB), so it
+        # is a real starving head; a head that can never fit would not hold.
         box = pol.Machine(10.0, BIG_DISK)
-        d = pol.decide([head, small, big], [], box, P2, now=P2.starve_secs + 100)
+        running = [pol.Running("r", "kernel", "check", 3.0, 3.0, budget_gb=3.0)]
+        d = pol.decide([head, small, big], running, box, P2, now=P2.starve_secs + 100)
         self.assertNotIn("h", d.start, "the head still cannot fit")
         self.assertIn("s", d.start, d.waits)
         self.assertIn("nothing passes it now", d.waits["b"])
@@ -245,6 +248,23 @@ class Policy(unittest.TestCase):
         d2 = pol.decide([edge], [pol.Running("k", "kernel", "test", 3.0, 3.0, budget_gb=3.0)],
                         pol.Machine(12.2, BIG_DISK), p)
         self.assertNotIn("CANNOT FIT", d2.waits["e"])
+
+    def test_a_job_that_cannot_fit_never_holds_the_queue(self):
+        # 2026-11-29: a persist nextest needing 18.1 GB on a 15.6 GB box waited
+        # 42 min, became the starving head, and stopped every job behind it.
+        p = pol.Policy(floor_gb=6, max_heavy=2, starve_secs=1800)
+        huge = pol.Request("p", "persist", "nextest", 15.1, created=0, budget_gb=15.1)
+        edge = pol.Request("e", "edge", "clippy", 6.0, created=100, budget_gb=7.5)
+        d = pol.decide([huge, edge], [], pol.Machine(15.6, BIG_DISK), p, now=2600)
+        self.assertNotIn("p", d.start)
+        self.assertIn("IT CANNOT FIT", d.waits["p"])
+        self.assertIn("e", d.start, "a job that fits starts past one that never can")
+        # A head that WOULD fit once others end still holds the queue (starvation guard).
+        big = pol.Request("b", "persist", "build", 9.0, created=0, budget_gb=10.5)
+        running = [pol.Running("r", "kernel", "test", 6.0, 6.0, budget_gb=6.0)]
+        d2 = pol.decide([big, edge], running, pol.Machine(12.0, BIG_DISK), p, now=2600)
+        self.assertNotIn("b", d2.start)
+        self.assertNotIn("e", d2.start, "a fitting-later head still holds what is behind it")
 
     def test_an_idle_hold_gives_back_its_reservation(self):
         # 2026-11-28: a kernel cargo test stuck on one idle thread held 3 GB at
