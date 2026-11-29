@@ -409,7 +409,11 @@ def _execute(job_id: str, req: Dict, argv: List[str], cap: float, timeout_secs: 
         _say(f"systemd user scopes unavailable (GRACE_SCHED_ALLOW_UNCAPPED=1): no kernel cap; the job's "
              f"process group is killed when its RSS passes {cap:.1f} GB")
         cmd = argv
-    _say(f"{job_id} running (cap {cap:.1f} GB): {' '.join(argv)[:200]}")
+    # KSM across the job's processes (no root): set on this supervisor, so the
+    # job tree inherits it through fork and exec (Eric 2026-11-29).
+    ksm_why = probe.ksm_merge_this_process()
+    _say(f"{job_id} running (cap {cap:.1f} GB{', KSM merge on' if ksm_why is None else ''}): "
+         f"{' '.join(argv)[:200]}" + (f" [KSM {ksm_why}]" if ksm_why else ""))
     started = time.time()
     child = subprocess.Popen(cmd, env=env, close_fds=True, start_new_session=True)
     # The process group first, at once: if this supervisor dies from here on,

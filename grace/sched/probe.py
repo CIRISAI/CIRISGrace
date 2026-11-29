@@ -271,3 +271,48 @@ def reset_failed(unit: str) -> None:
                        timeout=10, close_fds=True)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+# KSM (Kernel Samepage Merging): identical anonymous pages ACROSS processes are
+# kept once, copy-on-write. zram compresses each page on its own and never
+# shares between processes; KSM is the cross-process half. Shared libraries are
+# already one copy (file-backed page cache); what KSM finds is duplicated
+# anonymous memory: the same crate metadata parsed by parallel rustc processes,
+# identical test binaries' heaps, parallel worktrees of the same substrate.
+KSM_DIR = "/sys/kernel/mm/ksm"
+_PR_SET_MEMORY_MERGE = 67
+_PR_GET_MEMORY_MERGE = 68
+
+
+def ksm_merge_this_process() -> Optional[str]:
+    """Opt THIS process into KSM (``PR_SET_MEMORY_MERGE``). The flag is
+    inherited by children and kept across ``exec``, so a supervisor that sets it
+    before starting a job covers the whole job tree. No privilege is needed on
+    this kernel (7.0; the prctl is unprivileged). Returns None on success, or
+    why it did not take (an older kernel, or KSM absent), never raises."""
+    if os.environ.get("GRACE_SCHED_KSM", "1") != "1":
+        return "off (GRACE_SCHED_KSM=0)"
+    try:
+        import ctypes  # noqa: PLC0415
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_MEMORY_MERGE, 1, 0, 0, 0) != 0:
+            return f"prctl refused: {os.strerror(ctypes.get_errno())}"
+        if libc.prctl(_PR_GET_MEMORY_MERGE, 0, 0, 0, 0) != 1:
+            return "prctl did not take"
+        return None
+    except (OSError, AttributeError) as e:
+        return f"unavailable: {e}"
+
+
+def ksm_stats(base: str = KSM_DIR) -> Optional[Dict[str, int]]:
+    """KSM's own counters (run, pages_shared, pages_sharing, general_profit in
+    bytes), or None where the kernel has no KSM."""
+    out: Dict[str, int] = {}
+    for k in ("run", "pages_shared", "pages_sharing", "general_profit", "full_scans"):
+        try:
+            out[k] = int(Path(base, k).read_text().strip())
+        except (OSError, ValueError):
+            if k == "run":
+                return None
+    return out

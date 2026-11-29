@@ -26,6 +26,42 @@ def req(i, peak, prio="normal", created=0.0, owner=None):
     return pol.Request(i, owner or i, f"{i}-kind", peak, prio, created)
 
 
+class Ksm(unittest.TestCase):
+    """KSM merges identical anonymous pages ACROSS processes (zram compresses
+    each page alone). Jobs opt in with no root (Eric 2026-11-29)."""
+
+    def test_the_opt_in_reaches_a_child_through_exec(self):
+        if probe.ksm_stats() is None:
+            self.skipTest("no KSM on this kernel")
+        code = (
+            "import sys; sys.path.insert(0, %r)\n"
+            "from grace.sched import probe\n"
+            "why = probe.ksm_merge_this_process()\n"
+            "import subprocess\n"
+            "r = subprocess.run([sys.executable, '-c', "
+            "'import ctypes; print(ctypes.CDLL(None).prctl(68,0,0,0,0))'], capture_output=True, text=True)\n"
+            "print(why, r.stdout.strip())\n"
+        ) % str(ROOT)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        why, child = out.stdout.split()[-2:]
+        if why != "None":
+            self.skipTest(f"KSM opt-in not available here: {out.stdout}")
+        self.assertEqual(child, "1", "a child started after the opt-in is merge-enabled")
+
+    def test_off_switch_and_stats_shape(self):
+        os.environ["GRACE_SCHED_KSM"] = "0"
+        try:
+            self.assertIn("off", probe.ksm_merge_this_process())
+        finally:
+            del os.environ["GRACE_SCHED_KSM"]
+        with tempfile.TemporaryDirectory() as t:
+            for k, v in {"run": "1", "pages_shared": "10", "pages_sharing": "40",
+                         "general_profit": "123456", "full_scans": "3"}.items():
+                Path(t, k).write_text(v + "\n")
+            self.assertEqual(probe.ksm_stats(t)["pages_sharing"], 40)
+            self.assertIsNone(probe.ksm_stats(str(Path(t) / "absent")))
+
+
 class Policy(unittest.TestCase):
     def test_one_heavy_job_at_a_time(self):
         # Two heavy builds at once is how the OOM killer took terminal scopes.
