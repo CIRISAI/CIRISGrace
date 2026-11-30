@@ -234,6 +234,9 @@ def decide(
     #: v62 is the critical path; an edge test lane started beside a waiting
     #: critical lane would hold its memory for ten minutes).
     critical_waiting: Optional[Request] = None
+    #: A critical job (heavy or light) that has not started this pass, for any
+    #: reason. Lower-priority jobs leave it the last slot.
+    critical_pending: Optional[Request] = None
 
     if machine.psi_some_avg10 > policy.psi_max:
         for r in queue:
@@ -261,6 +264,10 @@ def decide(
         return d
 
     for r in order(queue):
+        # `order` puts every critical job first, so by the time a lower one is
+        # judged, `critical_pending` is a critical job that did not start.
+        if r.priority == "critical" and critical_pending is None:
+            critical_pending = r
         # BACKFILL past a starving head (Slurm's idea, sized to this box): a
         # SMALL job (measured need <= SMALL_GB on its last runs) may still
         # start, because it takes too little to matter to the head and ends
@@ -273,8 +280,32 @@ def decide(
                 f"{(now - head_starving.created) / 60:.0f} min; nothing passes it now"
             )
             continue
-        if count >= policy.max_running:
+        # SLOTS FOR THE CRITICAL PATH. A critical job may take one slot past
+        # max_running, and while a critical job waits, no lower-priority job
+        # takes the last ordinary slot. Three light holon jobs and a kernel
+        # fixture filled all four slots while edge 47's critical compile and
+        # persist's critical hook waited 7 min with 14.9 GB free (2026-11-29).
+        limit = policy.max_running + (1 if r.priority == "critical" else 0)
+        if count >= limit:
             d.waits[r.id] = f"{count} jobs running, the most this box runs at once"
+            continue
+        # And while a critical job waits for MEMORY, no lower job that is not
+        # small takes memory: every GB a 3 GB holon test held was a GB edge
+        # 47's critical clippy still lacked (2026-11-29).
+        if (r.priority != "critical" and critical_pending is not None and not r.small
+                and r.peak_gb > SMALL_GB
+                and str(d.waits.get(critical_pending.id, "")).startswith("memory")):
+            d.waits[r.id] = (
+                f"the critical {critical_pending.owner}:{critical_pending.kind} is waiting "
+                "for memory; nothing lower takes memory until it starts"
+            )
+            continue
+        if (r.priority != "critical" and critical_pending is not None
+                and count >= policy.max_running - 1):
+            d.waits[r.id] = (
+                f"the last slot is kept for the critical {critical_pending.owner}:"
+                f"{critical_pending.kind}, which is waiting"
+            )
             continue
         if (machine.cpu_psi_some_avg10 > policy.cpu_psi_max and count > 0
                 and r.priority != "critical" and not r.small
@@ -376,6 +407,8 @@ def decide(
                 critical_waiting = critical_waiting or r
             continue
         d.start.append(r.id)
+        if critical_pending is r:
+            critical_pending = None
         room -= r.budget()
         count += 1
         if heavy:

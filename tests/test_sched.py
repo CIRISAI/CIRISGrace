@@ -408,7 +408,7 @@ class Policy(unittest.TestCase):
         light = pol.Request("l", "verify", "fmt", 0.5, "normal", 2, budget_gb=2.5)
         d = pol.decide([crit, normal, light], running, pol.Machine(26, BIG_DISK), P2)
         self.assertNotIn("p", d.start, "memory is short: it waits")
-        self.assertIn("behind the critical persist:nextest", d.waits["n"])
+        self.assertIn("the critical persist:nextest", d.waits["n"])
         self.assertIn("l", d.start, "light work still backfills")
 
     def test_a_measured_spike_raises_a_low_declaration(self):
@@ -760,3 +760,44 @@ class Run(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- critical-path slots (2026-11-29) ---------------------------------------
+
+def _crit_box():
+    return pol.Machine(available_gb=24.0, disk_free_gb=100.0, psi_some_avg10=0.0)
+
+
+def test_critical_takes_a_slot_past_max_running():
+    running = [pol.Running(f"r{i}", "holon", "light", 1.0, 0.0) for i in range(4)]
+    q = [pol.Request("c", "edge", "edge 47", 2.0, "critical", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=60.0)
+    assert d.start == ["c"]
+
+
+def test_lower_job_leaves_the_last_slot_to_a_waiting_critical():
+    # 3 running; the critical job cannot start (heavy slots full), so the low
+    # light job must not take the 4th slot.
+    running = [pol.Running("h1", "x", "heavy", 6.0, 1.0), pol.Running("h2", "y", "heavy", 6.0, 1.0),
+               pol.Running("l1", "z", "light", 1.0, 0.0)]
+    q = [pol.Request("c", "edge", "edge 47", 6.0, "critical", 0.0),
+         pol.Request("lo", "holon", "small", 1.0, "low", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=60.0)
+    assert "c" not in d.start and "lo" not in d.start
+    assert "kept for the critical" in d.waits["lo"]
+
+
+def test_lower_job_still_starts_with_two_slots_free():
+    running = [pol.Running("l1", "z", "light", 1.0, 0.0), pol.Running("l2", "z", "light", 1.0, 0.0)]
+    q = [pol.Request("lo", "holon", "small", 1.0, "low", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=60.0)
+    assert d.start == ["lo"]
+
+
+def test_lower_job_takes_no_memory_while_a_critical_waits_for_memory():
+    running = [pol.Running("h1", "x", "heavy", 9.0, 8.0)]
+    q = [pol.Request("c", "edge", "edge 47", 9.0, "critical", 0.0),
+         pol.Request("lo", "holon", "light", 2.0, "low", 0.0)]
+    d = pol.decide(q, running, pol.Machine(available_gb=14.0, disk_free_gb=100.0), P2, now=60.0)
+    assert "c" not in d.start and "lo" not in d.start
+    assert "waiting for memory" in d.waits["lo"]
