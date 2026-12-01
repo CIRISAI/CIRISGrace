@@ -801,3 +801,63 @@ def test_lower_job_takes_no_memory_while_a_critical_waits_for_memory():
     d = pol.decide(q, running, pol.Machine(available_gb=14.0, disk_free_gb=100.0), P2, now=60.0)
     assert "c" not in d.start and "lo" not in d.start
     assert "waiting for memory" in d.waits["lo"]
+
+
+class Prune(unittest.TestCase):
+    """2026-12-01: the 0.6 server target reached 81 GB across eight pin moves,
+    and the disk fell under 40 GB three times. A unit's deps files are named
+    for the CRATE (and a test binary for its TARGET) while its fingerprint dir
+    is named for the PACKAGE, so a first prune keyed on names found 3.6 GB of
+    the 49 GB that was reclaimable: units join on the shared metadata hash."""
+
+    def _unit(self, prof, fp_name, deps_names, age_s):
+        h = fp_name.rsplit("-", 1)[1]
+        (prof / ".fingerprint" / fp_name).mkdir(parents=True)
+        (prof / ".fingerprint" / fp_name / "lib").write_text("x")
+        paths = [prof / ".fingerprint" / fp_name / "lib", prof / ".fingerprint" / fp_name]
+        for n in deps_names:
+            p = prof / "deps" / n.format(h=h)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"y" * 10)
+            paths.append(p)
+        t = time.time() - age_s
+        for p in paths:
+            os.utime(p, (t, t))
+
+    def test_units_join_package_crate_and_test_names_on_the_hash(self):
+        from grace.sched import prune
+        with tempfile.TemporaryDirectory() as d:
+            prof = Path(d) / "debug"
+            self._unit(prof, "ciris-persist-040c1f7292ae6561", ["libciris_persist-{h}.rlib", "ciris_persist-{h}.d"], 0)
+            self._unit(prof, "ciris-server-47943149076846e4", ["every_route_answers-{h}"], 0)
+            u = prune.units(prof)
+            self.assertEqual(len(u["ciris-persist-040c1f7292ae6561"]), 3)
+            self.assertEqual(len(u["ciris-server-47943149076846e4"]), 2)
+
+    def test_keep_newest_per_crate_but_only_when_idle(self):
+        from grace.sched import prune
+        with tempfile.TemporaryDirectory() as d:
+            prof = Path(d) / "debug"
+            for i, age in enumerate([60, 3 * 3600, 4 * 3600, 5 * 3600]):
+                self._unit(prof, f"ciris-persist-{i:016x}", ["libciris_persist-{h}.rlib"], age)
+            u = prune.units(prof)
+            now = time.time()
+            gone = prune.stale(u, now - 3 * 86400, keep=2, idle_cutoff=now - 2 * 3600)
+            self.assertEqual(gone, [f"ciris-persist-{2:016x}", f"ciris-persist-{3:016x}"])
+            # nothing idle long enough: nothing goes, whatever the count
+            self.assertEqual(prune.stale(u, now - 3 * 86400, keep=1, idle_cutoff=now - 6 * 3600), [])
+
+    def test_a_locked_profile_is_skipped(self):
+        import fcntl
+        from grace.sched import prune
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "CACHEDIR.TAG").write_text("x")
+            prof = Path(d) / "debug"
+            self._unit(prof, "ciris-persist-00000000000000aa", ["libciris_persist-{h}.rlib"], 10 * 86400)
+            with open(prof / ".cargo-lock", "a+") as lk:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+                n, _ = prune.prune(Path(d), days=1, log=lambda *_: None)
+                self.assertEqual(n, 0)
+            n, _ = prune.prune(Path(d), days=1, log=lambda *_: None)
+            self.assertEqual(n, 1)
+            self.assertFalse((prof / "deps" / "libciris_persist-00000000000000aa.rlib").exists())
