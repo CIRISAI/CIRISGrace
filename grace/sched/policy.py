@@ -52,7 +52,7 @@ named where it is enforced:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 #: Priority classes, best first.
@@ -107,6 +107,12 @@ class Policy:
     #: A reservation stops holding another owner's CRITICAL heavy job once that
     #: job has waited this long.
     reserve_yield_secs: float = 900.0
+    #: AGING: a waiting job moves up one priority class for every
+    #: `promote_secs` it has waited (low -> normal -> critical). A steady
+    #: stream of critical jobs otherwise holds normal and low work back without
+    #: end: holon, Constitution, ratchet and agent jobs waited one to two hours
+    #: behind the 62/47 critical path (2026-12-01). 0 disables it.
+    promote_secs: float = 2700.0
 
 
 @dataclass(frozen=True)
@@ -122,6 +128,8 @@ class Request:
     #: a SMALL job: its measured need stayed at or under SMALL_GB over its last
     #: runs (see `is_small`), so it is admitted against half the floor
     small: bool = False
+    #: the class the caller asked for, when waiting promoted it (`promoted`)
+    promoted_from: Optional[str] = None
 
     def heavy(self, p: Policy) -> bool:
         return self.peak_gb > p.heavy_gb
@@ -201,6 +209,15 @@ class Decision:
     projected_gb: float = 0.0
 
 
+def promoted(r: Request, now: float, policy: Policy) -> Request:
+    """`r` at the priority its waiting has earned (see Policy.promote_secs)."""
+    if policy.promote_secs <= 0 or r.priority not in PRIORITIES:
+        return r
+    steps = int(max(0.0, now - r.created) // policy.promote_secs)
+    rank = max(0, PRIORITIES.index(r.priority) - steps)
+    return r if PRIORITIES[rank] == r.priority else replace(r, priority=PRIORITIES[rank], promoted_from=r.priority)
+
+
 def order(queue: List[Request]) -> List[Request]:
     rank = {p: i for i, p in enumerate(PRIORITIES)}
     return sorted(queue, key=lambda r: (rank.get(r.priority, len(PRIORITIES)), r.created, r.id))
@@ -220,6 +237,7 @@ def decide(
     now: float = 0.0,
 ) -> Decision:
     d = Decision()
+    queue = [promoted(r, now, policy) for r in queue]
     room = projected(machine, running)
     # What this box could ever give a job: what is available now plus what the
     # scheduled jobs use (all of it comes back when they end).
@@ -328,7 +346,10 @@ def decide(
                 "heavy job starts until it does"
             )
             continue
-        yields = (r.priority == "critical" and now - r.created >= policy.reserve_yield_secs)
+        # A reservation is a promise a person made: only a job its CALLER marked
+        # critical passes it, never one that aged into the class.
+        yields = (r.priority == "critical" and r.promoted_from is None
+                  and now - r.created >= policy.reserve_yield_secs)
         if heavy and reserved_for and r.owner != reserved_for and not yields:
             d.waits[r.id] = (
                 f"the heavy slot is promised to {reserved_for} (until it unreserves; a critical job "

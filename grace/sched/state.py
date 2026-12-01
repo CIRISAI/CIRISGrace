@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import re
 import os
 import stat
 import time
@@ -190,10 +191,30 @@ def unreserve(d: Path) -> None:
     event(d, "unreserved")
 
 
+def family(kind: str) -> str:
+    """A kind with its run numbers and hashes blanked: "edge 47: gate 22 (x)"
+    and "edge 47: gate 23 (x)" are one family. A caller that numbers each run
+    gives every run a NEW kind, so its history never accumulated and each run
+    was admitted at its declaration: edge's "gate 22" declared 8 GB, used
+    ~60 MB, and held four critical jobs 20+ min (2026-12-01)."""
+    k = re.sub(r"\([^)]*\)", "", kind.lower())          # "(unsolicited fix, ...)" notes
+    k = re.sub(r"\b[0-9a-f]{7,40}\b", "#", k)             # commit and build hashes
+    return re.sub(r"\s+", " ", re.sub(r"\d+", "#", k)).strip()
+
+
 def history(d: Path, kind: str, need_only: bool = False) -> List[float]:
-    """This kind's measured peaks, oldest first. A malformed record (an append
-    cut short) is skipped on its own: stopping at it would hide every later
+    """This kind's measured peaks, oldest first; when the kind itself has no
+    record, its FAMILY's (see `family`). A malformed record (an append cut
+    short) is skipped on its own: stopping at it would hide every later
     measurement from admission for good."""
+    exact = _history(d, lambda k: k == kind, need_only)
+    if exact:
+        return exact
+    fam = family(kind)
+    return _history(d, lambda k: isinstance(k, str) and family(k) == fam, need_only)
+
+
+def _history(d: Path, match, need_only: bool) -> List[float]:
     try:
         lines = (d / "history.jsonl").read_text().splitlines()
     except OSError:
@@ -202,7 +223,7 @@ def history(d: Path, kind: str, need_only: bool = False) -> List[float]:
     for line in lines:
         try:
             rec = json.loads(line)
-            if not (isinstance(rec, dict) and rec.get("kind") == kind):
+            if not (isinstance(rec, dict) and match(rec.get("kind"))):
                 continue
             # A run's NEED (its anonymous memory) when it was measured; older
             # records carry only memory.peak, which also counts page cache.

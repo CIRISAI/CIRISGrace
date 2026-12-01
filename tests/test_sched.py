@@ -861,3 +861,51 @@ class Prune(unittest.TestCase):
             n, _ = prune.prune(Path(d), days=1, log=lambda *_: None)
             self.assertEqual(n, 1)
             self.assertFalse((prof / "deps" / "libciris_persist-00000000000000aa.rlib").exists())
+
+
+class Aging(unittest.TestCase):
+    """2026-12-01: under a steady stream of critical 62/47 jobs, holon,
+    Constitution, ratchet and agent jobs waited one to two hours."""
+
+    def test_a_waiting_job_climbs_one_class_per_promote_secs(self):
+        p = pol.Policy(promote_secs=2700)
+        low = req("l", 1, prio="low", created=0)
+        self.assertEqual(pol.promoted(low, 2000, p).priority, "low")
+        self.assertEqual(pol.promoted(low, 2800, p).priority, "normal")
+        self.assertEqual(pol.promoted(low, 5500, p).priority, "critical")
+        self.assertEqual(pol.promoted(low, 5500, p).promoted_from, "low")
+        self.assertEqual(pol.promoted(low, 99999, p).priority, "critical")
+        self.assertIs(pol.promoted(low, 5500, pol.Policy(promote_secs=0)), low)
+
+    def test_an_aged_normal_job_overtakes_younger_critical_work(self):
+        p = pol.Policy(floor_gb=6, max_heavy=1, promote_secs=2700)
+        old = req("old", 6, prio="normal", created=0)
+        young = req("young", 6, prio="critical", created=3000)
+        d = pol.decide([young, old], [], pol.Machine(20, BIG_DISK), p, now=3100)
+        self.assertEqual(d.start, ["old"], "aged into critical, and older, so it goes first")
+
+    def test_aging_never_passes_a_reservation(self):
+        p = pol.Policy(floor_gb=6, max_heavy=2, reserve_yield_secs=900, promote_secs=2700)
+        n = pol.Request("n", "edge", "clippy", 6.0, "normal", created=0, budget_gb=7.5)
+        d = pol.decide([n], [], pol.Machine(28, BIG_DISK), p, reserved_for="cirisserver", now=99999)
+        self.assertEqual(d.start, [])
+
+
+class KindFamily(unittest.TestCase):
+    """2026-12-01: edge numbered every gate run in its kind ("gate 22 (...)"),
+    so no run ever had history and each was admitted at its 8 GB declaration
+    while it used ~60 MB, holding four critical jobs 20+ min."""
+
+    def test_numbered_runs_share_a_family(self):
+        self.assertEqual(state.family("edge 47: gate 22 (unsolicited fix, media bound)"),
+                         state.family("edge 47: gate 26 (persist ba3b1580)"))
+        self.assertNotEqual(state.family("edge 47: gate 22"), state.family("edge 47: clippy"))
+
+    def test_history_falls_back_to_the_family_only_when_the_kind_has_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for k, g in [("edge 47: gate 22 (a)", 0.06), ("edge 47: gate 23 (b)", 0.07), ("x", 9.0)]:
+                state.record(d, kind=k, need_gb=g)
+            self.assertEqual(state.history(d, "edge 47: gate 24 (c)"), [0.06, 0.07])
+            state.record(d, kind="edge 47: gate 24 (c)", need_gb=5.0)
+            self.assertEqual(state.history(d, "edge 47: gate 24 (c)"), [5.0], "its own history wins")
