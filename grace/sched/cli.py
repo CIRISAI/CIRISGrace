@@ -44,6 +44,7 @@ def snapshot() -> Dict[str, Any]:
     return {
         "available_gb": round(m.available_gb, 1),
         "disk_free_gb": round(m.disk_free_gb, 1),
+        "ksm": probe.ksm_stats(),
         "projected_gb": dec.projected_gb,
         "policy": runner.policy_from_env().__dict__,
         "reservation": res,
@@ -77,6 +78,12 @@ def cmd_status(a) -> int:
         return 0
     print(f"box: {s['available_gb']} GB available, {s['projected_gb']} GB once running jobs peak, "
           f"{s['disk_free_gb']} GB disk free")
+    k = s.get("ksm")
+    if k:
+        saved = k.get("general_profit", 0) / 2**30
+        print(f"ksm: {'on' if k.get('run') == 1 else 'OFF (run=' + str(k.get('run')) + ')'}, "
+              f"{k.get('pages_sharing', 0)} pages merged into {k.get('pages_shared', 0)}, "
+              f"net {saved:.2f} GB saved across processes (jobs opt in; GRACE_SCHED_KSM=0 turns it off)")
     if s["reservation"]:
         r = s["reservation"]
         what = "the box (exclusive)" if r.get("exclusive") else "the heavy slot"

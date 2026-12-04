@@ -102,6 +102,8 @@ def running_view(d, track: bool = False, now: Optional[float] = None) -> List[po
             v["low_since"] = low
             state.put(d, "leases", v)
         out.append(pol.Running(v["id"], v["owner"], v["kind"], peak, used_f,
+                               expect_secs=pol.expected_secs(state.durations(d, v["kind"])),
+                               started=float(v.get("started") or 0.0),
                                budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
                                reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now,
                                                         low_since=low)))
@@ -124,7 +126,8 @@ def queue_view(d) -> List[pol.Request]:
     return [
         pol.Request(v["id"], v["owner"], v["kind"], float(v["peak_gb"]), v.get("priority", "normal"),
                     float(v.get("created", 0)), budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
-                    small=bool(v.get("small")))
+                    small=bool(v.get("small")),
+                    expect_secs=pol.expected_secs(state.durations(d, v["kind"])))
         for v in state.entries(d, "queue")
     ]
 
@@ -146,6 +149,7 @@ def policy_from_env() -> pol.Policy:
         settle_secs=float(e("GRACE_SCHED_SETTLE_SECS", 120)),
         idle_secs=float(e("GRACE_SCHED_IDLE_SECS", 600)),
         reserve_yield_secs=float(e("GRACE_SCHED_RESERVE_YIELD_SECS", 900)),
+        backfill_short_secs=float(e("GRACE_SCHED_BACKFILL_SHORT_SECS", 300)),
         psi_max=float(e("GRACE_SCHED_PSI_MAX", 10)),
         cpu_psi_max=float(e("GRACE_SCHED_CPU_PSI_MAX", 25)),
     )
@@ -409,7 +413,11 @@ def _execute(job_id: str, req: Dict, argv: List[str], cap: float, timeout_secs: 
         _say(f"systemd user scopes unavailable (GRACE_SCHED_ALLOW_UNCAPPED=1): no kernel cap; the job's "
              f"process group is killed when its RSS passes {cap:.1f} GB")
         cmd = argv
-    _say(f"{job_id} running (cap {cap:.1f} GB): {' '.join(argv)[:200]}")
+    # KSM across the job's processes (no root): set on this supervisor, so the
+    # job tree inherits it through fork and exec (Eric 2026-11-29).
+    ksm_why = probe.ksm_merge_this_process()
+    _say(f"{job_id} running (cap {cap:.1f} GB{', KSM merge on' if ksm_why is None else ''}): "
+         f"{' '.join(argv)[:200]}" + (f" [KSM {ksm_why}]" if ksm_why else ""))
     started = time.time()
     child = subprocess.Popen(cmd, env=env, close_fds=True, start_new_session=True)
     # The process group first, at once: if this supervisor dies from here on,

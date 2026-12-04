@@ -26,6 +26,42 @@ def req(i, peak, prio="normal", created=0.0, owner=None):
     return pol.Request(i, owner or i, f"{i}-kind", peak, prio, created)
 
 
+class Ksm(unittest.TestCase):
+    """KSM merges identical anonymous pages ACROSS processes (zram compresses
+    each page alone). Jobs opt in with no root (Eric 2026-11-29)."""
+
+    def test_the_opt_in_reaches_a_child_through_exec(self):
+        if probe.ksm_stats() is None:
+            self.skipTest("no KSM on this kernel")
+        code = (
+            "import sys; sys.path.insert(0, %r)\n"
+            "from grace.sched import probe\n"
+            "why = probe.ksm_merge_this_process()\n"
+            "import subprocess\n"
+            "r = subprocess.run([sys.executable, '-c', "
+            "'import ctypes; print(ctypes.CDLL(None).prctl(68,0,0,0,0))'], capture_output=True, text=True)\n"
+            "print(why, r.stdout.strip())\n"
+        ) % str(ROOT)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        why, child = out.stdout.split()[-2:]
+        if why != "None":
+            self.skipTest(f"KSM opt-in not available here: {out.stdout}")
+        self.assertEqual(child, "1", "a child started after the opt-in is merge-enabled")
+
+    def test_off_switch_and_stats_shape(self):
+        os.environ["GRACE_SCHED_KSM"] = "0"
+        try:
+            self.assertIn("off", probe.ksm_merge_this_process())
+        finally:
+            del os.environ["GRACE_SCHED_KSM"]
+        with tempfile.TemporaryDirectory() as t:
+            for k, v in {"run": "1", "pages_shared": "10", "pages_sharing": "40",
+                         "general_profit": "123456", "full_scans": "3"}.items():
+                Path(t, k).write_text(v + "\n")
+            self.assertEqual(probe.ksm_stats(t)["pages_sharing"], 40)
+            self.assertIsNone(probe.ksm_stats(str(Path(t) / "absent")))
+
+
 class Policy(unittest.TestCase):
     def test_one_heavy_job_at_a_time(self):
         # Two heavy builds at once is how the OOM killer took terminal scopes.
@@ -372,7 +408,7 @@ class Policy(unittest.TestCase):
         light = pol.Request("l", "verify", "fmt", 0.5, "normal", 2, budget_gb=2.5)
         d = pol.decide([crit, normal, light], running, pol.Machine(26, BIG_DISK), P2)
         self.assertNotIn("p", d.start, "memory is short: it waits")
-        self.assertIn("behind the critical persist:nextest", d.waits["n"])
+        self.assertIn("the critical persist:nextest", d.waits["n"])
         self.assertIn("l", d.start, "light work still backfills")
 
     def test_a_measured_spike_raises_a_low_declaration(self):
@@ -724,3 +760,205 @@ class Run(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- critical-path slots (2026-11-29) ---------------------------------------
+
+def _crit_box():
+    return pol.Machine(available_gb=24.0, disk_free_gb=100.0, psi_some_avg10=0.0)
+
+
+def test_critical_takes_a_slot_past_max_running():
+    running = [pol.Running(f"r{i}", "holon", "light", 1.0, 0.0) for i in range(4)]
+    q = [pol.Request("c", "edge", "edge 47", 2.0, "critical", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=60.0)
+    assert d.start == ["c"]
+
+
+def test_lower_job_leaves_the_last_slot_to_a_waiting_critical():
+    # 3 running; the critical job cannot start (heavy slots full), so the low
+    # light job must not take the 4th slot.
+    running = [pol.Running("h1", "x", "heavy", 6.0, 1.0), pol.Running("h2", "y", "heavy", 6.0, 1.0),
+               pol.Running("l1", "z", "light", 1.0, 0.0)]
+    q = [pol.Request("c", "edge", "edge 47", 6.0, "critical", 0.0),
+         pol.Request("lo", "holon", "small", 1.0, "low", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=60.0)
+    assert "c" not in d.start and "lo" not in d.start
+    assert "kept for the critical" in d.waits["lo"]
+
+
+def test_lower_job_still_starts_with_two_slots_free():
+    running = [pol.Running("l1", "z", "light", 1.0, 0.0), pol.Running("l2", "z", "light", 1.0, 0.0)]
+    q = [pol.Request("lo", "holon", "small", 1.0, "low", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=60.0)
+    assert d.start == ["lo"]
+
+
+def test_lower_job_takes_no_memory_while_a_critical_waits_for_memory():
+    running = [pol.Running("h1", "x", "heavy", 9.0, 8.0)]
+    q = [pol.Request("c", "edge", "edge 47", 9.0, "critical", 0.0),
+         pol.Request("lo", "holon", "light", 2.0, "low", 0.0)]
+    d = pol.decide(q, running, pol.Machine(available_gb=14.0, disk_free_gb=100.0), P2, now=60.0)
+    assert "c" not in d.start and "lo" not in d.start
+    assert "waiting for memory" in d.waits["lo"]
+
+
+class Prune(unittest.TestCase):
+    """2026-12-01: the 0.6 server target reached 81 GB across eight pin moves,
+    and the disk fell under 40 GB three times. A unit's deps files are named
+    for the CRATE (and a test binary for its TARGET) while its fingerprint dir
+    is named for the PACKAGE, so a first prune keyed on names found 3.6 GB of
+    the 49 GB that was reclaimable: units join on the shared metadata hash."""
+
+    def _unit(self, prof, fp_name, deps_names, age_s):
+        h = fp_name.rsplit("-", 1)[1]
+        (prof / ".fingerprint" / fp_name).mkdir(parents=True)
+        (prof / ".fingerprint" / fp_name / "lib").write_text("x")
+        paths = [prof / ".fingerprint" / fp_name / "lib", prof / ".fingerprint" / fp_name]
+        for n in deps_names:
+            p = prof / "deps" / n.format(h=h)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"y" * 10)
+            paths.append(p)
+        t = time.time() - age_s
+        for p in paths:
+            os.utime(p, (t, t))
+
+    def test_units_join_package_crate_and_test_names_on_the_hash(self):
+        from grace.sched import prune
+        with tempfile.TemporaryDirectory() as d:
+            prof = Path(d) / "debug"
+            self._unit(prof, "ciris-persist-040c1f7292ae6561", ["libciris_persist-{h}.rlib", "ciris_persist-{h}.d"], 0)
+            self._unit(prof, "ciris-server-47943149076846e4", ["every_route_answers-{h}"], 0)
+            u = prune.units(prof)
+            self.assertEqual(len(u["ciris-persist-040c1f7292ae6561"]), 3)
+            self.assertEqual(len(u["ciris-server-47943149076846e4"]), 2)
+
+    def test_keep_newest_per_crate_but_only_when_idle(self):
+        from grace.sched import prune
+        with tempfile.TemporaryDirectory() as d:
+            prof = Path(d) / "debug"
+            for i, age in enumerate([60, 3 * 3600, 4 * 3600, 5 * 3600]):
+                self._unit(prof, f"ciris-persist-{i:016x}", ["libciris_persist-{h}.rlib"], age)
+            u = prune.units(prof)
+            now = time.time()
+            gone = prune.stale(u, now - 3 * 86400, keep=2, idle_cutoff=now - 2 * 3600)
+            self.assertEqual(gone, [f"ciris-persist-{2:016x}", f"ciris-persist-{3:016x}"])
+            # nothing idle long enough: nothing goes, whatever the count
+            self.assertEqual(prune.stale(u, now - 3 * 86400, keep=1, idle_cutoff=now - 6 * 3600), [])
+
+    def test_a_locked_profile_is_skipped(self):
+        import fcntl
+        from grace.sched import prune
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "CACHEDIR.TAG").write_text("x")
+            prof = Path(d) / "debug"
+            self._unit(prof, "ciris-persist-00000000000000aa", ["libciris_persist-{h}.rlib"], 10 * 86400)
+            with open(prof / ".cargo-lock", "a+") as lk:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+                n, _ = prune.prune(Path(d), days=1, log=lambda *_: None)
+                self.assertEqual(n, 0)
+            n, _ = prune.prune(Path(d), days=1, log=lambda *_: None)
+            self.assertEqual(n, 1)
+            self.assertFalse((prof / "deps" / "libciris_persist-00000000000000aa.rlib").exists())
+
+
+class Aging(unittest.TestCase):
+    """2026-12-01: under a steady stream of critical 62/47 jobs, holon,
+    Constitution, ratchet and agent jobs waited one to two hours."""
+
+    def test_a_waiting_job_climbs_one_class_per_promote_secs(self):
+        p = pol.Policy(promote_secs=2700)
+        low = req("l", 1, prio="low", created=0)
+        self.assertEqual(pol.promoted(low, 2000, p).priority, "low")
+        self.assertEqual(pol.promoted(low, 2800, p).priority, "normal")
+        self.assertEqual(pol.promoted(low, 5500, p).priority, "critical")
+        self.assertEqual(pol.promoted(low, 5500, p).promoted_from, "low")
+        self.assertEqual(pol.promoted(low, 99999, p).priority, "critical")
+        self.assertIs(pol.promoted(low, 5500, pol.Policy(promote_secs=0)), low)
+
+    def test_an_aged_normal_job_overtakes_younger_critical_work(self):
+        p = pol.Policy(floor_gb=6, max_heavy=1, promote_secs=2700)
+        old = req("old", 6, prio="normal", created=0)
+        young = req("young", 6, prio="critical", created=3000)
+        d = pol.decide([young, old], [], pol.Machine(20, BIG_DISK), p, now=3100)
+        self.assertEqual(d.start, ["old"], "aged into critical, and older, so it goes first")
+
+    def test_aging_never_passes_a_reservation(self):
+        p = pol.Policy(floor_gb=6, max_heavy=2, reserve_yield_secs=900, promote_secs=2700)
+        n = pol.Request("n", "edge", "clippy", 6.0, "normal", created=0, budget_gb=7.5)
+        d = pol.decide([n], [], pol.Machine(28, BIG_DISK), p, reserved_for="cirisserver", now=99999)
+        self.assertEqual(d.start, [])
+
+
+class KindFamily(unittest.TestCase):
+    """2026-12-01: edge numbered every gate run in its kind ("gate 22 (...)"),
+    so no run ever had history and each was admitted at its 8 GB declaration
+    while it used ~60 MB, holding four critical jobs 20+ min."""
+
+    def test_numbered_runs_share_a_family(self):
+        self.assertEqual(state.family("edge 47: gate 22 (unsolicited fix, media bound)"),
+                         state.family("edge 47: gate 26 (persist ba3b1580)"))
+        self.assertNotEqual(state.family("edge 47: gate 22"), state.family("edge 47: clippy"))
+
+    def test_history_falls_back_to_the_family_only_when_the_kind_has_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for k, g in [("edge 47: gate 22 (a)", 0.06), ("edge 47: gate 23 (b)", 0.07), ("x", 9.0)]:
+                state.record(d, kind=k, need_gb=g)
+            self.assertEqual(state.history(d, "edge 47: gate 24 (c)"), [0.06, 0.07])
+            state.record(d, kind="edge 47: gate 24 (c)", need_gb=5.0)
+            self.assertEqual(state.history(d, "edge 47: gate 24 (c)"), [5.0], "its own history wins")
+
+
+# BACKFILL BY DURATION (2026-12-04): a critical job waiting for memory no
+# longer freezes a light job that is expected to end before it could start.
+def _backfill_box(now=10_000.0, blocker_expect=1200.0, blocker_age=300.0):
+    blocker = pol.Running("b", "persist", "mutant", 10.0, 2.5, budget_gb=10.0,
+                          expect_secs=blocker_expect, started=now - blocker_age if blocker_expect else 0.0)
+    crit = pol.Request("c", "persist", "hook", 11.4, "critical", now - 60, budget_gb=13.1)
+    return blocker, crit, pol.Machine(15.5, 200.0), now
+
+
+def test_a_short_light_job_backfills_past_a_critical_memory_waiter():
+    blocker, crit, m, now = _backfill_box()            # the blocker ends in ~15 min
+    short = pol.Request("s", "holon", "lean check", 2.0, "low", now - 600, expect_secs=240.0)
+    d = pol.decide([crit, short], [blocker], m, now=now)
+    assert "c" in d.waits and d.waits["c"].startswith("memory")
+    assert "expected to start in about 15 min, when persist:mutant ends" in d.waits["c"]
+    assert d.start == ["s"]
+
+
+def test_a_job_that_would_outlast_the_shadow_still_waits():
+    blocker, crit, m, now = _backfill_box()
+    long_ = pol.Request("l", "edge", "full", 2.0, "normal", now - 600, expect_secs=1800.0)
+    d = pol.decide([crit, long_], [blocker], m, now=now)
+    assert d.start == [] and "nothing lower takes memory" in d.waits["l"]
+
+
+def test_a_job_with_no_measured_run_time_never_backfills():
+    blocker, crit, m, now = _backfill_box()
+    unknown = pol.Request("u", "holon", "new thing", 2.0, "low", now - 600)
+    d = pol.decide([crit, unknown], [blocker], m, now=now)
+    assert d.start == [] and "measured runs" in d.waits["u"]
+
+
+def test_with_no_known_end_only_a_short_job_backfills():
+    blocker, crit, m, now = _backfill_box(blocker_expect=None)
+    short = pol.Request("s", "holon", "lean check", 2.0, "low", now - 600, expect_secs=240.0)
+    mid = pol.Request("m", "holon", "build", 2.0, "low", now - 500, expect_secs=600.0)
+    d = pol.decide([crit, short, mid], [blocker], m, now=now)
+    assert d.start == ["s"] and "m" in d.waits
+    assert "no run time is known" in d.waits["c"]
+
+
+def test_a_heavy_job_never_backfills():
+    blocker, crit, m, now = _backfill_box()
+    heavy = pol.Request("h", "edge", "clippy", 5.0, "normal", now - 600, expect_secs=60.0)
+    d = pol.decide([crit, heavy], [blocker], m, now=now)
+    assert d.start == []
+
+
+def test_expected_secs_needs_three_runs():
+    assert pol.expected_secs([10, 20]) is None
+    assert pol.expected_secs([10, 20, 40]) == 50.0
