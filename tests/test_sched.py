@@ -909,3 +909,56 @@ class KindFamily(unittest.TestCase):
             self.assertEqual(state.history(d, "edge 47: gate 24 (c)"), [0.06, 0.07])
             state.record(d, kind="edge 47: gate 24 (c)", need_gb=5.0)
             self.assertEqual(state.history(d, "edge 47: gate 24 (c)"), [5.0], "its own history wins")
+
+
+# BACKFILL BY DURATION (2026-12-04): a critical job waiting for memory no
+# longer freezes a light job that is expected to end before it could start.
+def _backfill_box(now=10_000.0, blocker_expect=1200.0, blocker_age=300.0):
+    blocker = pol.Running("b", "persist", "mutant", 10.0, 2.5, budget_gb=10.0,
+                          expect_secs=blocker_expect, started=now - blocker_age if blocker_expect else 0.0)
+    crit = pol.Request("c", "persist", "hook", 11.4, "critical", now - 60, budget_gb=13.1)
+    return blocker, crit, pol.Machine(15.5, 200.0), now
+
+
+def test_a_short_light_job_backfills_past_a_critical_memory_waiter():
+    blocker, crit, m, now = _backfill_box()            # the blocker ends in ~15 min
+    short = pol.Request("s", "holon", "lean check", 2.0, "low", now - 600, expect_secs=240.0)
+    d = pol.decide([crit, short], [blocker], m, now=now)
+    assert "c" in d.waits and d.waits["c"].startswith("memory")
+    assert "expected to start in about 15 min, when persist:mutant ends" in d.waits["c"]
+    assert d.start == ["s"]
+
+
+def test_a_job_that_would_outlast_the_shadow_still_waits():
+    blocker, crit, m, now = _backfill_box()
+    long_ = pol.Request("l", "edge", "full", 2.0, "normal", now - 600, expect_secs=1800.0)
+    d = pol.decide([crit, long_], [blocker], m, now=now)
+    assert d.start == [] and "nothing lower takes memory" in d.waits["l"]
+
+
+def test_a_job_with_no_measured_run_time_never_backfills():
+    blocker, crit, m, now = _backfill_box()
+    unknown = pol.Request("u", "holon", "new thing", 2.0, "low", now - 600)
+    d = pol.decide([crit, unknown], [blocker], m, now=now)
+    assert d.start == [] and "measured runs" in d.waits["u"]
+
+
+def test_with_no_known_end_only_a_short_job_backfills():
+    blocker, crit, m, now = _backfill_box(blocker_expect=None)
+    short = pol.Request("s", "holon", "lean check", 2.0, "low", now - 600, expect_secs=240.0)
+    mid = pol.Request("m", "holon", "build", 2.0, "low", now - 500, expect_secs=600.0)
+    d = pol.decide([crit, short, mid], [blocker], m, now=now)
+    assert d.start == ["s"] and "m" in d.waits
+    assert "no run time is known" in d.waits["c"]
+
+
+def test_a_heavy_job_never_backfills():
+    blocker, crit, m, now = _backfill_box()
+    heavy = pol.Request("h", "edge", "clippy", 5.0, "normal", now - 600, expect_secs=60.0)
+    d = pol.decide([crit, heavy], [blocker], m, now=now)
+    assert d.start == []
+
+
+def test_expected_secs_needs_three_runs():
+    assert pol.expected_secs([10, 20]) is None
+    assert pol.expected_secs([10, 20, 40]) == 50.0

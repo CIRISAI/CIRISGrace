@@ -113,6 +113,16 @@ class Policy:
     #: end: holon, Constitution, ratchet and agent jobs waited one to two hours
     #: behind the 62/47 critical path (2026-12-01). 0 disables it.
     promote_secs: float = 2700.0
+    #: BACKFILL BY DURATION (EASY backfill, Slurm/Maui): while a critical job
+    #: waits for memory, a lower light job whose kind has a measured run time
+    #: may still start when it is expected to END before the critical job
+    #: could start anyway (the "shadow": when the running jobs it waits on are
+    #: expected to end). Where that time is not known (a running job with no
+    #: measured run time), only a job expected to end within
+    #: `backfill_short_secs` passes. One critical 13 GB hook that needed a
+    #: 10 GB job to end froze nine lower jobs for up to 54 min with 16 GB
+    #: available, several of them minutes long (2026-12-04). 0 disables it.
+    backfill_short_secs: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -130,6 +140,8 @@ class Request:
     small: bool = False
     #: the class the caller asked for, when waiting promoted it (`promoted`)
     promoted_from: Optional[str] = None
+    #: how long this kind is expected to run (see `expected_secs`), or None
+    expect_secs: Optional[float] = None
 
     def heavy(self, p: Policy) -> bool:
         return self.peak_gb > p.heavy_gb
@@ -151,6 +163,21 @@ class Running:
     uncapped: bool = False
     #: the reservation this job keeps after RECLAIM (see Policy), or None
     reclaimed_gb: Optional[float] = None
+    #: how long this kind is expected to run in all, and when it started
+    expect_secs: Optional[float] = None
+    started: float = 0.0
+
+    def remaining_secs(self, now: float) -> Optional[float]:
+        """Expected seconds until this job ends; None when not known (no
+        measured run time, or it has already run past it)."""
+        if self.expect_secs is None or not self.started:
+            return None
+        left = self.expect_secs - (now - self.started)
+        return left if left > 0 else None
+
+    def reserved_gb(self) -> float:
+        """What its end gives back to `room`: its use plus its headroom."""
+        return self.used_gb + self.headroom_gb()
 
     def effective_peak(self) -> float:
         return self.peak_gb if self.reclaimed_gb is None else min(self.peak_gb, self.reclaimed_gb)
@@ -209,6 +236,37 @@ class Decision:
     projected_gb: float = 0.0
 
 
+#: Successful runs of a kind before its run time is trusted for BACKFILL.
+BACKFILL_RUNS = 3
+
+
+def expected_secs(secs_history: List[float], margin: float = 1.25) -> Optional[float]:
+    """How long a kind is expected to run: the longest of its last five
+    successful runs, with a margin. None until it has BACKFILL_RUNS of them."""
+    if len(secs_history) < BACKFILL_RUNS:
+        return None
+    return max(secs_history[-5:]) * margin
+
+
+def shadow_secs(need_gb: float, room: float, running: List[Running], now: float) -> Tuple[Optional[float], str]:
+    """In how many seconds a job that needs `need_gb` of projected room could
+    start, as the running jobs end at their expected times, and the job whose
+    end it waits on. (None, name) when that depends on a job whose end is not
+    known; (None, "") when even every running job ending would not make room."""
+    known = sorted(((j.remaining_secs(now), j) for j in running if j.remaining_secs(now) is not None),
+                   key=lambda t: t[0])
+    unknown = [j for j in running if j.remaining_secs(now) is None]
+    for left, j in known:
+        room += j.reserved_gb()
+        if room >= need_gb:
+            return left, f"{j.owner}:{j.kind}"
+    for j in sorted(unknown, key=lambda j: -j.reserved_gb()):
+        room += j.reserved_gb()
+        if room >= need_gb:
+            return None, f"{j.owner}:{j.kind}"
+    return None, ""
+
+
 def promoted(r: Request, now: float, policy: Policy) -> Request:
     """`r` at the priority its waiting has earned (see Policy.promote_secs)."""
     if policy.promote_secs <= 0 or r.priority not in PRIORITIES:
@@ -255,6 +313,10 @@ def decide(
     #: A critical job (heavy or light) that has not started this pass, for any
     #: reason. Lower-priority jobs leave it the last slot.
     critical_pending: Optional[Request] = None
+    #: what the critical job waiting for memory needs, for BACKFILL's shadow
+    critical_need: Optional[float] = None
+    running_at_start = list(running)
+    room_at_start = room
 
     if machine.psi_some_avg10 > policy.psi_max:
         for r in queue:
@@ -313,11 +375,21 @@ def decide(
         if (r.priority != "critical" and critical_pending is not None and not r.small
                 and r.peak_gb > SMALL_GB
                 and str(d.waits.get(critical_pending.id, "")).startswith("memory")):
-            d.waits[r.id] = (
-                f"the critical {critical_pending.owner}:{critical_pending.kind} is waiting "
-                "for memory; nothing lower takes memory until it starts"
-            )
-            continue
+            # BACKFILL BY DURATION: see Policy.backfill_short_secs.
+            fits_before = False
+            if (policy.backfill_short_secs > 0 and r.expect_secs is not None
+                    and not r.heavy(policy) and critical_need is not None):
+                shadow, _ = shadow_secs(critical_need, room_at_start, running_at_start, now)
+                fits_before = r.expect_secs <= (policy.backfill_short_secs if shadow is None else shadow)
+            if not fits_before:
+                d.waits[r.id] = (
+                    f"the critical {critical_pending.owner}:{critical_pending.kind} is waiting "
+                    "for memory; nothing lower takes memory until it starts"
+                    + ("" if r.expect_secs is not None or r.heavy(policy) else
+                       f" (a light job passes once its kind has {BACKFILL_RUNS} measured runs "
+                       "that end before it could start)")
+                )
+                continue
         if (r.priority != "critical" and critical_pending is not None
                 and count >= policy.max_running - 1):
             d.waits[r.id] = (
@@ -409,6 +481,14 @@ def decide(
                 f"{policy.floor_gb:.0f} GB floor for its expected peak, "
                 f"{room:.1f} GB projected free once running jobs reach their peaks"
             )
+            if critical_pending is r and critical_need is None:
+                critical_need = need
+            if r.priority == "critical" and best <= capacity:
+                shadow, blocker = shadow_secs(need, room, running_at_start, now)
+                if shadow is not None:
+                    d.waits[r.id] += f"; expected to start in about {max(1, round(shadow / 60))} min, when {blocker} ends"
+                elif blocker:
+                    d.waits[r.id] += f"; it starts when {blocker} ends, and no run time is known for that"
             if best > capacity:
                 d.waits[r.id] += (
                     f". IT CANNOT FIT as the box stands: it needs {best:.1f} GB even on an idle box, "

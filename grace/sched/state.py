@@ -236,6 +236,41 @@ def _history(d: Path, match, need_only: bool) -> List[float]:
     return out
 
 
+_DURATIONS: Dict[str, Any] = {"key": None, "exact": {}, "family": {}}
+
+
+def durations(d: Path, kind: str) -> List[float]:
+    """How long this kind's successful runs took (seconds, oldest first); its
+    FAMILY's when the kind itself has none. BACKFILL reads it on every tick,
+    so the parsed file is kept until it changes."""
+    path = d / "history.jsonl"
+    try:
+        st = path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    if _DURATIONS["key"] != key:
+        exact: Dict[str, List[float]] = {}
+        fam: Dict[str, List[float]] = {}
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+                k = rec.get("kind") if isinstance(rec, dict) else None
+                if not isinstance(k, str) or rec.get("rc") != 0 or rec.get("timed_out"):
+                    continue
+                secs = float(rec.get("secs") or 0)
+            except (ValueError, TypeError):
+                continue
+            exact.setdefault(k, []).append(secs)
+            fam.setdefault(family(k), []).append(secs)
+        _DURATIONS.update(key=key, exact=exact, family=fam)
+    return _DURATIONS["exact"].get(kind) or _DURATIONS["family"].get(family(kind)) or []
+
+
 def record(d: Path, **fields: Any) -> None:
     with open(d / "history.jsonl", "a") as f:
         f.write(json.dumps(fields, sort_keys=True) + "\n")
