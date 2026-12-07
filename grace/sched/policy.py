@@ -68,7 +68,11 @@ class Policy:
     floor_gb: float = 6.0
     heavy_gb: float = 4.0
     disk_floor_gb: float = 30.0
+    #: Jobs at once, NOT counting light ones (see `Running.light`).
     max_running: int = 4
+    #: How long a running job must have stayed at or under SMALL_GB before it
+    #: stops counting against `max_running`.
+    light_after_secs: float = 300.0
     starve_secs: float = 1800.0
     #: Heavy jobs at once. Each runs hard-capped in its own scope and admission
     #: reserves every cap, so the memory budget, not a count of one, is what
@@ -166,6 +170,25 @@ class Running:
     #: how long this kind is expected to run in all, and when it started
     expect_secs: Optional[float] = None
     started: float = 0.0
+    #: a small job by its kind's history (see `Request.small`)
+    small: bool = False
+    #: the most this job has used so far (GB); None when not tracked
+    max_used_gb: Optional[float] = None
+
+    def light(self, policy: "Policy", now: float) -> bool:
+        """A job that does not count against `max_running`: a small kind, or
+        one that has run `light_after_secs` and never used more than SMALL_GB.
+        Memory and CPU pressure still gate everything; only the COUNT ignores
+        it. Four holon jobs using 0.0-0.12 GB between them held all four slots
+        for over an hour while eight more waited on the count alone
+        (Eric, 2026-12-07: "let memory and CPU pressure decide")."""
+        if self.uncapped:
+            return False
+        if self.small:
+            return True
+        seen = self.max_used_gb if self.max_used_gb is not None else self.used_gb
+        return (self.started > 0 and now - self.started >= policy.light_after_secs
+                and max(seen, self.used_gb) <= SMALL_GB)
 
     def remaining_secs(self, now: float) -> Optional[float]:
         """Expected seconds until this job ends; None when not known (no
@@ -302,7 +325,7 @@ def decide(
     capacity = machine.available_gb + sum(j.used_gb for j in running if not j.uncapped)
     d.projected_gb = round(room, 1)
     heavy_holders: List[str] = [f"{r.owner}:{r.kind}" for r in running if r.heavy(policy)]
-    count = len(running)
+    count = sum(1 for j in running if not j.light(policy, now))
     head_starving: Optional[Request] = None
     #: A critical heavy job that could not start this pass. Nothing heavy of a
     #: lower class starts until it does, so memory a normal job would take is
@@ -366,7 +389,7 @@ def decide(
         # fixture filled all four slots while edge 47's critical compile and
         # persist's critical hook waited 7 min with 14.9 GB free (2026-11-29).
         limit = policy.max_running + (1 if r.priority == "critical" else 0)
-        if count >= limit:
+        if count >= limit and not r.small:
             d.waits[r.id] = f"{count} jobs running, the most this box runs at once"
             continue
         # And while a critical job waits for MEMORY, no lower job that is not
@@ -390,14 +413,14 @@ def decide(
                        "that end before it could start)")
                 )
                 continue
-        if (r.priority != "critical" and critical_pending is not None
+        if (r.priority != "critical" and critical_pending is not None and not r.small
                 and count >= policy.max_running - 1):
             d.waits[r.id] = (
                 f"the last slot is kept for the critical {critical_pending.owner}:"
                 f"{critical_pending.kind}, which is waiting"
             )
             continue
-        if (machine.cpu_psi_some_avg10 > policy.cpu_psi_max and count > 0
+        if (machine.cpu_psi_some_avg10 > policy.cpu_psi_max and (count > 0 or running)
                 and r.priority != "critical" and not r.small
                 and now - r.created < policy.starve_secs):
             d.waits[r.id] = (
@@ -511,7 +534,8 @@ def decide(
         if critical_pending is r:
             critical_pending = None
         room -= r.budget()
-        count += 1
+        if not r.small:
+            count += 1
         if heavy:
             heavy_holders.append(f"{r.owner}:{r.kind}")
     return d

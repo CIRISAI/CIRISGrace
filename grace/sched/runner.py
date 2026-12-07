@@ -104,6 +104,8 @@ def running_view(d, track: bool = False, now: Optional[float] = None) -> List[po
         out.append(pol.Running(v["id"], v["owner"], v["kind"], peak, used_f,
                                expect_secs=pol.expected_secs(state.durations(d, v["kind"])),
                                started=float(v.get("started") or 0.0),
+                               small=bool(v.get("small")),
+                               max_used_gb=max_used,
                                budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
                                reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now,
                                                         low_since=low)))

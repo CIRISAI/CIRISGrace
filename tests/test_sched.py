@@ -962,3 +962,47 @@ def test_a_heavy_job_never_backfills():
 def test_expected_secs_needs_three_runs():
     assert pol.expected_secs([10, 20]) is None
     assert pol.expected_secs([10, 20, 40]) == 50.0
+
+
+# --- light jobs do not hold slots (Eric, 2026-12-07) -------------------------
+
+def test_light_running_jobs_do_not_count_against_max_running():
+    # Four jobs that have run 10 min and never used more than 0.12 GB.
+    running = [pol.Running(f"r{i}", "holon", "census", 3.0, 0.1, started=1.0, max_used_gb=0.12)
+               for i in range(4)]
+    q = [pol.Request("n", "server", "cargo build", 2.0, "normal", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=601.0)
+    assert d.start == ["n"]
+
+
+def test_a_job_counts_until_it_has_stayed_light_long_enough():
+    running = [pol.Running(f"r{i}", "holon", "census", 3.0, 0.1, started=500.0, max_used_gb=0.12)
+               for i in range(4)]
+    q = [pol.Request("n", "server", "cargo build", 2.0, "normal", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=601.0)
+    assert d.start == [] and "the most this box runs at once" in d.waits["n"]
+
+
+def test_a_job_that_once_used_more_than_small_still_counts():
+    running = [pol.Running(f"r{i}", "edge", "test", 3.0, 0.1, started=1.0, max_used_gb=2.5)
+               for i in range(4)]
+    q = [pol.Request("n", "server", "cargo build", 2.0, "normal", 0.0)]
+    d = pol.decide(q, running, _crit_box(), P2, now=601.0)
+    assert d.start == []
+
+
+def test_a_small_request_is_not_held_by_the_count():
+    running = [pol.Running(f"r{i}", "edge", "test", 3.0, 2.0, started=1.0, max_used_gb=2.5)
+               for i in range(4)]
+    q = [pol.Request("s", "persist", "hook", 0.3, "low", 0.0, small=True)]
+    d = pol.decide(q, running, _crit_box(), P2, now=601.0)
+    assert d.start == ["s"]
+
+
+def test_cpu_pressure_still_holds_a_job_beside_light_ones():
+    running = [pol.Running(f"r{i}", "holon", "census", 3.0, 0.1, started=1.0, max_used_gb=0.12)
+               for i in range(4)]
+    busy = pol.Machine(available_gb=24.0, disk_free_gb=100.0, psi_some_avg10=0.0, cpu_psi_some_avg10=90.0)
+    q = [pol.Request("n", "server", "cargo build", 2.0, "normal", 0.0)]
+    d = pol.decide(q, running, busy, P2, now=601.0)
+    assert d.start == []
