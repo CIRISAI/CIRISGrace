@@ -1006,3 +1006,18 @@ def test_cpu_pressure_still_holds_a_job_beside_light_ones():
     q = [pol.Request("n", "server", "cargo build", 2.0, "normal", 0.0)]
     d = pol.decide(q, running, busy, P2, now=601.0)
     assert d.start == []
+
+
+def test_a_critical_job_passes_a_lower_class_starving_head():
+    # A running 4 GB job; the edge job (11 GB on this box) could fit once it
+    # ends, so it is the starving head; the critical build fits now.
+    running = [pol.Running("r", "holon", "census", 4.0, 4.0, budget_gb=4.0)]
+    box = pol.Machine(available_gb=10.5, disk_free_gb=100.0, psi_some_avg10=0.0)
+    big = pol.Request("e", "edge", "clippy", 7.0, "normal", 0.0)
+    crit = pol.Request("s", "server", "cargo build", 5.6, "critical", 0.0)
+    d = pol.decide([big, crit], running, box, P2, now=4000.0)
+    assert "s" in d.start and "e" not in d.start, d
+    # A NORMAL job of the same size still waits behind the starving head.
+    norm = pol.Request("n", "agent", "cargo build", 5.6, "normal", 0.0)
+    d = pol.decide([big, norm], running, box, P2, now=4000.0)
+    assert "n" not in d.start and "nothing passes it now" in d.waits["n"], d

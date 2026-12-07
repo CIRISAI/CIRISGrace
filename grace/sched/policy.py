@@ -377,7 +377,15 @@ def decide(
         # soon. Everything else waits behind the head. One 9.5 GB lane that
         # could not fit held five jobs for 30+ min, two of them commit hooks
         # and a 0.3 GB test (2026-11-22).
-        if head_starving is not None and not r.small:
+        # A job submitted critical is not held behind a starving head that was
+        # submitted at a LOWER class (aging may have promoted it): the
+        # starving rule keeps memory for a waiting job against jobs of its own
+        # class and below, not against the critical path (2026-12-07: a server
+        # critical build that fitted waited behind an edge clippy that could
+        # not fit at all).
+        if (head_starving is not None and not r.small
+                and not (r.priority == "critical" and r.promoted_from is None
+                         and (head_starving.promoted_from or head_starving.priority) != "critical")):
             d.waits[r.id] = (
                 f"behind {head_starving.owner}:{head_starving.kind}, which has waited "
                 f"{(now - head_starving.created) / 60:.0f} min; nothing passes it now"
