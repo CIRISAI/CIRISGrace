@@ -98,7 +98,37 @@ def cmd_status(a) -> int:
     print("waiting:" if s["waiting"] else "waiting: nobody")
     for w in s["waiting"]:
         print(f"  {w['id']}  {w['owner']}:{w['kind']}  [{w['priority']}]  {w['for']}  — {w['why']}")
+    # What ended badly in the last day, so an owner sees it without its log
+    # (2026-12-08: holon could not tell whether its rc 75s were lost work;
+    # persist could not tell whether an exit 137 was grace's cap).
+    for line in recent_trouble(state.root(), time.time() - 86400):
+        print(line)
     return 0
+
+
+def recent_trouble(d, since: float) -> List[str]:
+    out: List[str] = []
+    p = Path(d) / "events.jsonl"
+    if not p.exists():
+        return out
+    for raw in p.read_text().splitlines()[-5000:]:
+        try:
+            e = json.loads(raw)
+            at = time.mktime(time.strptime(e["at"][:19], "%Y-%m-%dT%H:%M:%S"))
+        except (ValueError, KeyError):
+            continue
+        if at < since:
+            continue
+        who = f"{e.get('owner')}:{e.get('kind')}"
+        if e["event"] == "gave_up":
+            out.append(f"  {e['at'][11:16]}  {who}  gave up waiting (rc 75): {str(e.get('why', ''))[:120]}")
+        elif e["event"] == "finished" and e.get("oom_killed"):
+            out.append(f"  {e['at'][11:16]}  {who}  killed at its memory cap (peak {e.get('peak_gb')} GB)")
+        elif e["event"] == "finished" and e.get("timed_out"):
+            out.append(f"  {e['at'][11:16]}  {who}  killed at its --timeout")
+    if out:
+        out.insert(0, "last 24 h, ended badly:")
+    return out[:31]
 
 
 def cmd_doctor(a) -> int:
