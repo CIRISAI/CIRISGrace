@@ -343,7 +343,15 @@ def run(argv: List[str], owner: str, kind: str, declared_gb: Optional[float],
             _say(f"{too_big}; refusing ({EXIT_TOO_BIG}). Pass --cap to run it at a cap you choose.")
             return EXIT_TOO_BIG
         me = os.getpid()
-        small = pol.is_small(state.history(d, kind, need_only=True))
+        hist = state.history(d, kind, need_only=True)
+        # A job DECLARED small (--peak <= 1 GB) under a cap that bounds it
+        # (<= SMALL_GB + 1.5) is small before it has history: if it lies, its
+        # cap kills it at 2.5 GB. 2026-12-08: 12+ holon jobs measured under
+        # 1 GB, each with a new kind string, sat behind a starving head.
+        small = pol.is_small(hist) or (
+            declared_gb is not None and declared_gb <= pol.SMALL_GB
+            and cap <= pol.SMALL_GB + 1.5
+            and (not hist or max(hist[-5:]) <= pol.SMALL_GB))
         req = {"id": job_id, "owner": owner, "kind": kind, "peak_gb": peak, "peak_source": source,
                "cap_gb": cap, "scoped": scoped, "small": small,
                "priority": priority, "created": time.time(), "pid": me,

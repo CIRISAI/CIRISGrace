@@ -538,6 +538,20 @@ class Run(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "grace.sched", *args], env=self.env,
                               capture_output=True, text=True, cwd=str(ROOT), **kw)
 
+    def _lease_small(self, *args):
+        cmd = "import json,glob,os; print('SMALL', [json.load(open(f)).get('small') for f in glob.glob(os.environ['GRACE_SCHED_DIR']+'/leases/*.json')])"
+        r = self.sched("run", "--owner", "t", "--kind", "smallprobe", *args, "--", sys.executable, "-c", cmd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_a_job_declared_small_under_a_bounding_cap_is_small_at_once(self):
+        """2026-12-08: holon's sub-1 GB jobs each had a new kind string, so
+        none was small by history and all sat behind a starving head."""
+        self.assertIn("SMALL [True]", self._lease_small("--peak", "0.8"))
+        self.assertIn("SMALL [False]", self._lease_small("--peak", "0.8", "--cap", "7.5"),
+                      "a cap that lets it grow past small does not count")
+        self.assertIn("SMALL [False]", self._lease_small("--peak", "3"))
+
     def test_the_job_inherits_no_scheduler_descriptor_and_done_is_automatic(self):
         probe_cmd = ("import os,sys; fds=[os.readlink(f'/proc/self/fd/{f}') for f in os.listdir('/proc/self/fd')"
                      " if os.path.exists(f'/proc/self/fd/{f}')]; print('FDS', [f for f in fds if 'grace' in f or 'mutex' in f])")
