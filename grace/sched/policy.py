@@ -299,9 +299,25 @@ def promoted(r: Request, now: float, policy: Policy) -> Request:
     return r if PRIORITIES[rank] == r.priority else replace(r, priority=PRIORITIES[rank], promoted_from=r.priority)
 
 
-def order(queue: List[Request]) -> List[Request]:
+def order(queue: List[Request], policy: Optional["Policy"] = None) -> List[Request]:
+    """Highest class first; within a class, first in first out by when each
+    job ENTERED that class. A job its caller submitted there entered when it
+    was submitted; one that waited its way up (AGING) entered when it was
+    promoted, `promote_secs` per class climbed after it was submitted.
+    2026-12-08: a normal job promoted to critical after 45 min, submitted 22 s
+    before a caller-critical release gate, took the 14.2 GB the gate fitted in
+    and held it out for another hour; by entry it is 45 min behind the gate.
+    An aged job still passes critical work that came in after its promotion."""
     rank = {p: i for i, p in enumerate(PRIORITIES)}
-    return sorted(queue, key=lambda r: (rank.get(r.priority, len(PRIORITIES)), r.created, r.id))
+    step = policy.promote_secs if policy is not None else 0.0
+
+    def entered(r: Request) -> float:
+        if not r.promoted_from or step <= 0:
+            return r.created
+        climbed = rank.get(r.promoted_from, 0) - rank.get(r.priority, 0)
+        return r.created + max(0, climbed) * step
+
+    return sorted(queue, key=lambda r: (rank.get(r.priority, len(PRIORITIES)), entered(r), r.id))
 
 
 def projected(machine: Machine, running: List[Running]) -> float:
@@ -366,7 +382,7 @@ def decide(
             )
         return d
 
-    for r in order(queue):
+    for r in order(queue, policy):
         # `order` puts every critical job first, so by the time a lower one is
         # judged, `critical_pending` is a critical job that did not start.
         if r.priority == "critical" and critical_pending is None:

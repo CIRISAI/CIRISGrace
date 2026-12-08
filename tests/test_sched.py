@@ -884,6 +884,16 @@ class Aging(unittest.TestCase):
         d = pol.decide([young, old], [], pol.Machine(20, BIG_DISK), p, now=3100)
         self.assertEqual(d.start, ["old"], "aged into critical, and older, so it goes first")
 
+    def test_a_job_aged_into_critical_queues_from_its_promotion(self):
+        """2026-12-08: edge-gap1-portmap (normal, 11:03:22) aged to critical
+        at 11:48 and, by submission time, went before a caller-critical
+        release gate submitted at 11:03:44; only one fitted."""
+        p = pol.Policy(floor_gb=6, max_heavy=1, promote_secs=2700)
+        aged = req("aged", 6, prio="normal", created=0)
+        gate = req("gate", 6, prio="critical", created=22)
+        d = pol.decide([aged, gate], [], pol.Machine(20, BIG_DISK), p, now=3100)
+        self.assertEqual(d.start, ["gate"], "the gate was in critical 45 min before the aged job")
+
     def test_aging_never_passes_a_reservation(self):
         p = pol.Policy(floor_gb=6, max_heavy=2, reserve_yield_secs=900, promote_secs=2700)
         n = pol.Request("n", "edge", "clippy", 6.0, "normal", created=0, budget_gb=7.5)
