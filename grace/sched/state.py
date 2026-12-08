@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import re
 import os
 import stat
 import time
@@ -190,10 +191,30 @@ def unreserve(d: Path) -> None:
     event(d, "unreserved")
 
 
+def family(kind: str) -> str:
+    """A kind with its run numbers and hashes blanked: "edge 47: gate 22 (x)"
+    and "edge 47: gate 23 (x)" are one family. A caller that numbers each run
+    gives every run a NEW kind, so its history never accumulated and each run
+    was admitted at its declaration: edge's "gate 22" declared 8 GB, used
+    ~60 MB, and held four critical jobs 20+ min (2026-12-01)."""
+    k = re.sub(r"\([^)]*\)", "", kind.lower())          # "(unsolicited fix, ...)" notes
+    k = re.sub(r"\b[0-9a-f]{7,40}\b", "#", k)             # commit and build hashes
+    return re.sub(r"\s+", " ", re.sub(r"\d+", "#", k)).strip()
+
+
 def history(d: Path, kind: str, need_only: bool = False) -> List[float]:
-    """This kind's measured peaks, oldest first. A malformed record (an append
-    cut short) is skipped on its own: stopping at it would hide every later
+    """This kind's measured peaks, oldest first; when the kind itself has no
+    record, its FAMILY's (see `family`). A malformed record (an append cut
+    short) is skipped on its own: stopping at it would hide every later
     measurement from admission for good."""
+    exact = _history(d, lambda k: k == kind, need_only)
+    if exact:
+        return exact
+    fam = family(kind)
+    return _history(d, lambda k: isinstance(k, str) and family(k) == fam, need_only)
+
+
+def _history(d: Path, match, need_only: bool) -> List[float]:
     try:
         lines = (d / "history.jsonl").read_text().splitlines()
     except OSError:
@@ -202,7 +223,7 @@ def history(d: Path, kind: str, need_only: bool = False) -> List[float]:
     for line in lines:
         try:
             rec = json.loads(line)
-            if not (isinstance(rec, dict) and rec.get("kind") == kind):
+            if not (isinstance(rec, dict) and match(rec.get("kind"))):
                 continue
             # A run's NEED (its anonymous memory) when it was measured; older
             # records carry only memory.peak, which also counts page cache.
@@ -213,6 +234,41 @@ def history(d: Path, kind: str, need_only: bool = False) -> List[float]:
         except (ValueError, TypeError):
             continue
     return out
+
+
+_DURATIONS: Dict[str, Any] = {"key": None, "exact": {}, "family": {}}
+
+
+def durations(d: Path, kind: str) -> List[float]:
+    """How long this kind's successful runs took (seconds, oldest first); its
+    FAMILY's when the kind itself has none. BACKFILL reads it on every tick,
+    so the parsed file is kept until it changes."""
+    path = d / "history.jsonl"
+    try:
+        st = path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    if _DURATIONS["key"] != key:
+        exact: Dict[str, List[float]] = {}
+        fam: Dict[str, List[float]] = {}
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+                k = rec.get("kind") if isinstance(rec, dict) else None
+                if not isinstance(k, str) or rec.get("rc") != 0 or rec.get("timed_out"):
+                    continue
+                secs = float(rec.get("secs") or 0)
+            except (ValueError, TypeError):
+                continue
+            exact.setdefault(k, []).append(secs)
+            fam.setdefault(family(k), []).append(secs)
+        _DURATIONS.update(key=key, exact=exact, family=fam)
+    return _DURATIONS["exact"].get(kind) or _DURATIONS["family"].get(family(kind)) or []
 
 
 def record(d: Path, **fields: Any) -> None:

@@ -102,7 +102,12 @@ def running_view(d, track: bool = False, now: Optional[float] = None) -> List[po
             v["low_since"] = low
             state.put(d, "leases", v)
         out.append(pol.Running(v["id"], v["owner"], v["kind"], peak, used_f,
+                               expect_secs=pol.expected_secs(state.durations(d, v["kind"])),
+                               started=float(v.get("started") or 0.0),
+                               small=bool(v.get("small")),
+                               max_used_gb=max_used,
                                budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
+                               budget_by_cap=os.environ.get("GRACE_SCHED_BUDGET_CAP") == "1",
                                reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now,
                                                         low_since=low)))
     # Builds under the legacy cargo_guard.sh never asked this scheduler, but
@@ -124,7 +129,8 @@ def queue_view(d) -> List[pol.Request]:
     return [
         pol.Request(v["id"], v["owner"], v["kind"], float(v["peak_gb"]), v.get("priority", "normal"),
                     float(v.get("created", 0)), budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
-                    small=bool(v.get("small")))
+                    small=bool(v.get("small")),
+                    expect_secs=pol.expected_secs(state.durations(d, v["kind"])))
         for v in state.entries(d, "queue")
     ]
 
@@ -146,6 +152,7 @@ def policy_from_env() -> pol.Policy:
         settle_secs=float(e("GRACE_SCHED_SETTLE_SECS", 120)),
         idle_secs=float(e("GRACE_SCHED_IDLE_SECS", 600)),
         reserve_yield_secs=float(e("GRACE_SCHED_RESERVE_YIELD_SECS", 900)),
+        backfill_short_secs=float(e("GRACE_SCHED_BACKFILL_SHORT_SECS", 300)),
         psi_max=float(e("GRACE_SCHED_PSI_MAX", 10)),
         cpu_psi_max=float(e("GRACE_SCHED_CPU_PSI_MAX", 25)),
     )
@@ -336,7 +343,15 @@ def run(argv: List[str], owner: str, kind: str, declared_gb: Optional[float],
             _say(f"{too_big}; refusing ({EXIT_TOO_BIG}). Pass --cap to run it at a cap you choose.")
             return EXIT_TOO_BIG
         me = os.getpid()
-        small = pol.is_small(state.history(d, kind, need_only=True))
+        hist = state.history(d, kind, need_only=True)
+        # A job DECLARED small (--peak <= 1 GB) under a cap that bounds it
+        # (<= SMALL_GB + 1.5) is small before it has history: if it lies, its
+        # cap kills it at 2.5 GB. 2026-12-08: 12+ holon jobs measured under
+        # 1 GB, each with a new kind string, sat behind a starving head.
+        small = pol.is_small(hist) or (
+            declared_gb is not None and declared_gb <= pol.SMALL_GB
+            and cap <= pol.SMALL_GB + 1.5
+            and (not hist or max(hist[-5:]) <= pol.SMALL_GB))
         req = {"id": job_id, "owner": owner, "kind": kind, "peak_gb": peak, "peak_source": source,
                "cap_gb": cap, "scoped": scoped, "small": small,
                "priority": priority, "created": time.time(), "pid": me,
@@ -409,7 +424,11 @@ def _execute(job_id: str, req: Dict, argv: List[str], cap: float, timeout_secs: 
         _say(f"systemd user scopes unavailable (GRACE_SCHED_ALLOW_UNCAPPED=1): no kernel cap; the job's "
              f"process group is killed when its RSS passes {cap:.1f} GB")
         cmd = argv
-    _say(f"{job_id} running (cap {cap:.1f} GB): {' '.join(argv)[:200]}")
+    # KSM across the job's processes (no root): set on this supervisor, so the
+    # job tree inherits it through fork and exec (Eric 2026-11-29).
+    ksm_why = probe.ksm_merge_this_process()
+    _say(f"{job_id} running (cap {cap:.1f} GB{', KSM merge on' if ksm_why is None else ''}): "
+         f"{' '.join(argv)[:200]}" + (f" [KSM {ksm_why}]" if ksm_why else ""))
     started = time.time()
     child = subprocess.Popen(cmd, env=env, close_fds=True, start_new_session=True)
     # The process group first, at once: if this supervisor dies from here on,

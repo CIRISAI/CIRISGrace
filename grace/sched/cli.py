@@ -44,6 +44,7 @@ def snapshot() -> Dict[str, Any]:
     return {
         "available_gb": round(m.available_gb, 1),
         "disk_free_gb": round(m.disk_free_gb, 1),
+        "ksm": probe.ksm_stats(),
         "projected_gb": dec.projected_gb,
         "policy": runner.policy_from_env().__dict__,
         "reservation": res,
@@ -77,6 +78,12 @@ def cmd_status(a) -> int:
         return 0
     print(f"box: {s['available_gb']} GB available, {s['projected_gb']} GB once running jobs peak, "
           f"{s['disk_free_gb']} GB disk free")
+    k = s.get("ksm")
+    if k:
+        saved = k.get("general_profit", 0) / 2**30
+        print(f"ksm: {'on' if k.get('run') == 1 else 'OFF (run=' + str(k.get('run')) + ')'}, "
+              f"{k.get('pages_sharing', 0)} pages merged into {k.get('pages_shared', 0)}, "
+              f"net {saved:.2f} GB saved across processes (jobs opt in; GRACE_SCHED_KSM=0 turns it off)")
     if s["reservation"]:
         r = s["reservation"]
         what = "the box (exclusive)" if r.get("exclusive") else "the heavy slot"
@@ -91,7 +98,37 @@ def cmd_status(a) -> int:
     print("waiting:" if s["waiting"] else "waiting: nobody")
     for w in s["waiting"]:
         print(f"  {w['id']}  {w['owner']}:{w['kind']}  [{w['priority']}]  {w['for']}  — {w['why']}")
+    # What ended badly in the last day, so an owner sees it without its log
+    # (2026-12-08: holon could not tell whether its rc 75s were lost work;
+    # persist could not tell whether an exit 137 was grace's cap).
+    for line in recent_trouble(state.root(), time.time() - 86400):
+        print(line)
     return 0
+
+
+def recent_trouble(d, since: float) -> List[str]:
+    out: List[str] = []
+    p = Path(d) / "events.jsonl"
+    if not p.exists():
+        return out
+    for raw in p.read_text().splitlines()[-5000:]:
+        try:
+            e = json.loads(raw)
+            at = time.mktime(time.strptime(e["at"][:19], "%Y-%m-%dT%H:%M:%S"))
+        except (ValueError, KeyError):
+            continue
+        if at < since:
+            continue
+        who = f"{e.get('owner')}:{e.get('kind')}"
+        if e["event"] == "gave_up":
+            out.append(f"  {e['at'][11:16]}  {who}  gave up waiting (rc 75): {str(e.get('why', ''))[:120]}")
+        elif e["event"] == "finished" and e.get("oom_killed"):
+            out.append(f"  {e['at'][11:16]}  {who}  killed at its memory cap (peak {e.get('peak_gb')} GB)")
+        elif e["event"] == "finished" and e.get("timed_out"):
+            out.append(f"  {e['at'][11:16]}  {who}  killed at its --timeout")
+    if out:
+        out.insert(0, "last 24 h, ended badly:")
+    return out[:31]
 
 
 def cmd_doctor(a) -> int:
