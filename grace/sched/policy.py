@@ -174,6 +174,8 @@ class Running:
     small: bool = False
     #: the most this job has used so far (GB); None when not tracked
     max_used_gb: Optional[float] = None
+    #: Budget this job at its cap, the pre-12-08 rule (GRACE_SCHED_BUDGET_CAP=1).
+    budget_by_cap: bool = False
 
     def light(self, policy: "Policy", now: float) -> bool:
         """A job that does not count against `max_running`: a small kind, or
@@ -213,7 +215,16 @@ class Running:
         Its cap, or after RECLAIM the smaller reservation it settled to."""
         if self.reclaimed_gb is not None:
             return max(0.0, self.reclaimed_gb - self.used_gb)
-        return max(0.0, max(self.peak_gb, self.budget_gb or 0.0) - self.used_gb)
+        if self.budget_by_cap or self.max_used_gb is None:
+            return max(0.0, max(self.peak_gb, self.budget_gb or 0.0) - self.used_gb)
+        # BUDGET THE ESTIMATE, not the cap (2026-12-08): five jobs reserved
+        # 16.5 GB at their caps while using 3.3, and a critical release gate
+        # waited an hour with 21-23 GB available. Across 1,102 jobs the median
+        # peak was 16% of the estimate and 17 went over it by >1 GB. The cap
+        # stays each job's kill line; the floor and the PSI gate absorb the
+        # rare overrun. A job already past its estimate is budgeted at what it
+        # reached.
+        return max(0.0, max(self.peak_gb, self.max_used_gb) - self.used_gb)
 
 
 def reclaim(peak_gb: float, used_gb: float, max_used_gb: float, settled_since: Optional[float],

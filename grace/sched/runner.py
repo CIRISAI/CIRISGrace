@@ -107,6 +107,7 @@ def running_view(d, track: bool = False, now: Optional[float] = None) -> List[po
                                small=bool(v.get("small")),
                                max_used_gb=max_used,
                                budget_gb=float(v.get("cap_gb") or v["peak_gb"]),
+                               budget_by_cap=os.environ.get("GRACE_SCHED_BUDGET_CAP") == "1",
                                reclaimed_gb=pol.reclaim(peak, used_f, max_used, settled, now, pol_now,
                                                         low_since=low)))
     # Builds under the legacy cargo_guard.sh never asked this scheduler, but

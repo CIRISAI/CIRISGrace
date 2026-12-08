@@ -901,6 +901,27 @@ class Aging(unittest.TestCase):
         self.assertEqual(d.start, [])
 
 
+class BudgetTheEstimate(unittest.TestCase):
+    """2026-12-08: five jobs reserved 16.5 GB at their caps while using 3.3;
+    edge's critical 0.6.6 gate (cap 8.5, peak 7) waited an hour with 21-23 GB
+    available."""
+
+    def test_a_running_job_is_budgeted_at_its_estimate_not_its_cap(self):
+        r = pol.Running("a", "edge", "portmap", 6.0, 0.2, budget_gb=7.5, max_used_gb=0.48)
+        self.assertAlmostEqual(r.headroom_gb(), 5.8)
+        r = pol.Running("a", "edge", "portmap", 6.0, 0.2, budget_gb=7.5, max_used_gb=0.48, budget_by_cap=True)
+        self.assertAlmostEqual(r.headroom_gb(), 7.3)
+
+    def test_a_job_past_its_estimate_keeps_what_it_reached(self):
+        r = pol.Running("a", "edge", "TLC", 3.6, 2.39, budget_gb=6.5, max_used_gb=3.72)
+        self.assertAlmostEqual(r.headroom_gb(), 1.33)
+
+    def test_a_late_peaking_job_keeps_its_estimate_while_it_ramps(self):
+        """ratchet PATH-2 loads ~3 GB then fills to ~8 over minutes."""
+        r = pol.Running("a", "ratchet", "path", 8.0, 3.0, budget_gb=9.5, max_used_gb=3.0)
+        self.assertAlmostEqual(r.headroom_gb(), 5.0)
+
+
 class KindFamily(unittest.TestCase):
     """2026-12-01: edge numbered every gate run in its kind ("gate 22 (...)"),
     so no run ever had history and each was admitted at its 8 GB declaration
