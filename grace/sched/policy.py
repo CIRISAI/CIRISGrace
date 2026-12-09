@@ -32,7 +32,9 @@ named where it is enforced:
   owner is not taken by anyone else's heavy job.
 - A JOB THAT CANNOT FIT IS SAID SO AT ONCE. When even an idle box (every
   scheduled job ended) could not hold its best-case need as the box's other
-  load stands, its wait reason says IT CANNOT FIT and what to resubmit with (edge's 45.3.1 clippy,
+  load stands, its wait reason says IT CANNOT FIT and what to resubmit with,
+  and it never becomes the starving head or the critical waiter: it would
+  hold everything behind it while it cannot start itself (edge's 45.3.1 clippy,
   --peak 10, sat 21 min at [critical] against 15.2 GB, 2026-11-28).
 - AN IDLE HOLD GIVES BACK ITS RESERVATION. A job whose use has stayed at or
   under `idle_fraction` of its estimate for `idle_secs` (a hung test, a waiter)
@@ -361,9 +363,16 @@ def decide(
                     f"and with every scheduled job ended this box frees {capacity:.1f} GB; unless "
                     "other load leaves, it waits forever. Resubmit with --peak near its measured need"
                 )
-            if heavy and now - r.created >= policy.starve_secs:
+            # A job that CANNOT FIT as the box stands never holds the queue: it
+            # cannot start whatever else waits, so making it the starving head
+            # (or the critical waiter) only stops everything behind it. A
+            # persist nextest at a 15.1 GB estimate (18.1 GB needed, 15.6 GB
+            # possible) became the head after 30 min and held edge's critical
+            # 46.0 clippy, a server clippy and three more (2026-11-29).
+            cannot_fit = best > capacity
+            if heavy and not cannot_fit and now - r.created >= policy.starve_secs:
                 head_starving = r
-            if heavy and r.priority == "critical":
+            if heavy and not cannot_fit and r.priority == "critical":
                 critical_waiting = critical_waiting or r
             continue
         d.start.append(r.id)
